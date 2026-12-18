@@ -1,6 +1,3 @@
-Below is a complete GitHub README draft for **gen_kernel**. It treats gen_kernel as the central operating-system build orchestrator, with the YAML configuration as its primary interface and the other projects as cooperating build, runtime, security, and presentation systems.
-
-I've included a comprehensive `gen_kernel.yaml` reference configuration and detailed explanations of its sections and options. One distinction is important: the architecture and capabilities below reflect the supplied design; the YAML example is a consolidated v0.1 reference configuration, not a claim that every option is already implemented in a released parser.
 
 # gen_kernel
 
