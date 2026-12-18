@@ -1,7 +1,3 @@
-Thank you — the repository scan is complete, and everything needed to define **gen_kernel** is now on the table. Below is the foundation document: what each repo contributes, the one architectural correction that makes the whole thing buildable, the full YAML schema, the complete build-process definition with live kernel download/verification, programmatic menuconfig control, and the JVM/MSIL/LLVM integration lanes. This is the specification `gen_kernel.py` will be written against in our next sessions.
-
----
-
 # gen_kernel — Foundation Document v0.1
 
 ## 1. Repository Scan: What We Are Chaining
@@ -533,3 +529,507 @@ And the schema rule inherited from gcgen's own security posture: **any cipher pi
 Three decisions to confirm before M1: **(1)** default channel `longterm → 6.18.y` (recommended) vs. conservative `6.12.y`; **(2)** your first target machine's fingerprint (the Intel workstation, or the laptop you use daily — the fingerprint utility can be a 200-line Python starter); **(3)** whether M2's rootfs is fully distro-less (LOWL init, your documented design) or a Debian-package staging lane for faster bring-up. My recommendation: distro-less from day one — it matches every document you've written, and the CAS makes it affordable.
 
 The abstraction you asked for is now concrete: **one YAML, label-selected profiles, a verified kernel from a known working state, menuconfig as an object model, JIT tailoring where the hardware actually permits it, and your five factories chained into a single signed artifact.** Ready to write M1 whenever you are.
+
+Confirmed against current kernel sources before writing this: mainline now ships a native-CPU build option (`CONFIG_X86_NATIVE_CPU`, new in Linux 6.16, enables `-march=native` for kernel builds) [[5]], and the graysky2 compiler patch (now `kernel_compiler_patch`) still provides the finer per-microarchitecture targets as an out-of-tree patch [[23]]. Both facts are wired into the design below.
+
+This is **gen_kernel schema v1.1** — an additive delta over the v1 foundation document. Three changes: the runtime tier now natively accepts **`.cx` and `.ps` scripts**, a **Python lane** joins JVM/MSIL/LLVM, and the **target CPU drives a native image footprint** all the way to the ISO.
+
+---
+
+## 1. Script Runtimes: `.cx`, `.ps`, and the Compilation Contract
+
+Your gen_desktop repo already defines the two script forms — `main.cx` (AOT-eligible core) and `user.ps` (VM-only, sandboxed, fuel-limited). gen_kernel adopts that contract verbatim and makes it an **OS-level** declaration, not just an application-level one. The same scripts that build a desktop app can now build the boot chain.
+
+**Extension policy (enforced by schema validation, not convention):**
+
+| Extension | Lane | Allowed modes | Compiler | Lands in | Privilege |
+|---|---|---|---|---|---|
+| `.cx` | Core CXScript | `aot` \| `vm` \| `hybrid` | gen-desktop CX compiler → C++20 (AOT) or `.cxb` bytecode (VM) | Supervisor binary / initramfs | Tier 1 (System JIT) or Tier 2 |
+| `.ps` | Peripheral/policy script | **`vm` only** — schema rejects `aot` on `.ps` | gen-desktop bytecode compiler → embedded `const uint8_t[]` | Rootfs script registry | Tier 2, always fuel-limited |
+| `.lowl` | LOWL systems | AIR (interp → baseline → optimizing) | lowlc / AIR pipeline | Supervisor + services | Tier 1 or Tier 2 |
+| `.py` | Python (§2) | interpreted \| frozen | CPython / Nuitka | Rootfs | Tier 2 by default |
+
+Both backends resolve imports through the **same host registry** — so a `.cx` compiled to C++20 and a `.ps` running as bytecode call the identical `gen_data_component` plugin ABI. One object bus, no drift.
+
+```yaml
+runtimes:
+  system_jit:
+    engine: lowl_air
+    supervisor: true
+    capabilities: [CAP_SYS_ADMIN, CAP_NET_ADMIN, CAP_SYS_NICE]
+    scripts:                              # the boot chain, declared
+      - { source: scripts/init.lowl }                     # PID-1 bring-up
+      - { source: scripts/supervisor.cx, mode: aot }      # compiled into supervisor
+      - { source: scripts/compositor.cx, mode: aot }
+      - { source: scripts/desktop_policy.ps, mode: vm,    # hot-swappable policy
+          sandbox: strict, fuel: 300000 }
+
+  application_jit:
+    engine: lowl_air
+    scripts:
+      - { source: scripts/user/*.ps, mode: vm, sandbox: strict, fuel: 300000 }
+      - { source: scripts/widgets/*.cx, mode: hybrid }    # core AOT, marked scripts VM
+    sandbox: { seccomp: profiles/app.bpf, landlock: [/usr, /home, /var/lib/lowl] }
+
+  cxscript:
+    compiler: gen_desktop                 # reuse src/cppux_build/cx — never a second parser
+    cppux_source: ../cppux-native
+    build_cppux_plugin: true              # VM canvas plugin (46 ops) built at S5
+    bytecode_dir: build/cxb               # .ps → .cxb, embedded as byte arrays
+    registry: gen_container://system/script_registry
+    require: { sha256: true, signature: true }   # unregistered script → typed deny
+```
+
+**Pipeline (stage S5, extended):** `gen-desktop bytecode script.ps -o script.cxb` for every `.ps`; the CX AOT emitter lowers `.cx` cores into the generated supervisor C++20; `vm_boot.cpp` attaches the VM and the cppux canvas plugin; every artifact's sha256 + signature is written into the script registry and the sealed manifest. This is exactly your LOWL Platform document's database-backed script repository — now populated at build time, verified at load time.
+
+---
+
+## 2. The Python Option
+
+Python joins the managed-runtime table with the same honesty rules as JVM/MSIL: ring-3 only, Tier 2 by default, everything declared and frozen at build time.
+
+```yaml
+runtimes:
+  python:
+    enabled: true
+    version: "3.12"
+    mode: embedded                # system_service | embedded | frozen
+    embed:
+      static: true                # static CPython, zipped stdlib, no test modules
+    packages:
+      lockfile: python/requirements.lock    # hash-pinned; like cppux.lock.json
+      download: false             # exit 10 unless --download authorizes acquisition
+    scripts:
+      - { source: scripts/provision.py }        # first-boot wizard
+      - { source: scripts/telemetry.py, sandbox: strict }
+    sandbox:
+      seccomp: profiles/py.bpf
+      landlock: [/var/lib/lowl, /home]
+      rlimits: { cpu_s: 30, as_mb: 256, nofile: 64 }
+    tier: application             # schema warns loudly if set to system
+```
+
+| Mode | What ships | Footprint cost | Use |
+|---|---|---|---|
+| `system_service` | Full CPython staged as an early service | ~45 MB | Provisioning, admin tooling, dev images |
+| `embedded` | Static CPython + zipped stdlib, test modules stripped | ~12–18 MB | Default for desktop images |
+| `frozen` | Nuitka-compiled single binaries per script (experimental flag) | ~5–10 MB/app | Kiosk/appliance, no interpreter exposed |
+
+Two rules inherited from your own design laws: **no runtime `pip`** — wheels are resolved from the lockfile at S5 and vendored into the image (nothing discovered at runtime); and **host Python ≠ target Python** — the orchestrator (`gen_kernel.py`) runs on the build host's interpreter and is never shipped unless this block asks for it. Also note the JVM lane gets the same footprint treatment via `jlink --add-modules` (~50 MB custom runtime instead of a ~300 MB JDK) when `jvm.minimal: true`.
+
+---
+
+## 3. `target.cpu`: The CPU Is Now a First-Class Build Input
+
+This is the Gentoo lesson made declarative: your source-built Gentoo machine was fast because of `-march` tuning plus a trimmed config. gen_kernel now takes the CPU and propagates it **everywhere** — kernel, cppux, gcgen components, data components, JIT policy.
+
+```yaml
+target:
+  arch: x86_64
+  cpu:
+    march: auto                  # auto | native | x86-64-v2/v3/v4 | alderlake | znver4 | …
+    mtune: auto
+    isa_level: auto              # resolved psABI level, recorded in manifest
+    kernel_opt: auto             # kconfig choice derived from march (table below)
+    uarch_patch: false           # true → apply graysky2 kernel_compiler_patch
+    flags_extra: []              # e.g. ["-fno-plt"] — appended, never replacing march
+  fingerprint: fingerprints/workstation.yaml
+```
+
+**Resolution rule (critical):** `march: auto` resolves from the **target fingerprint**, never from the build host. `native` is only legal when `fingerprint.host == build_host` — otherwise the schema rejects it. This is what makes a build farm correct: one factory produces tuned images for machines it has never run on.
+
+**CPU → kernel Kconfig → flags mapping:**
+
+| march input | Mainline Kconfig (6.18 LTS) | With uarch_patch [[23]] | KCFLAGS / CXXFLAGS |
+|---|---|---|---|
+| `x86-64` (portable) | `CONFIG_GENERIC_CPU` | — | (none) |
+| `x86-64-v2` | `CONFIG_GENERIC_CPU2` | — | `-march=x86-64-v2` |
+| `x86-64-v3` | `CONFIG_GENERIC_CPU3` | — | `-march=x86-64-v3` |
+| `x86-64-v4` | `CONFIG_GENERIC_CPU4` | — | `-march=x86-64-v4` |
+| `alderlake` (i7-12700K) | `GENERIC_CPU3` + KCFLAGS | `CONFIG_MALDERLAKE` | `-march=alderlake -mtune=alderlake` |
+| `znver4` | `GENERIC_CPU3` + KCFLAGS | `CONFIG_MZEN4` | `-march=znver4 -mtune=znver4` |
+| `native` (host==target) | `CONFIG_X86_NATIVE_CPU` [[5]] | — | `-march=native` |
+
+Mainline ≥6.9 carries the psABI level options, and ≥6.16 adds the true `-march=native` switch [[5]]; exact uarch names come from the graysky2 patch, which gen_kernel applies through the existing `kernel.source.patches[]` mechanism — hash-pinned like everything else [[23]].
+
+**Propagation (stage S0 computes once, every factory consumes):**
+
+| Consumer | Mechanism |
+|---|---|
+| Kernel (S2/S3) | Kconfig choice + `KCFLAGS="-march=… -mtune=…"` |
+| cppux / gen-desktop (S8) | `CXXFLAGS` + CMake args into `--cppux-source` build |
+| gcgen components (S6) | `toolchain.opt` + arch flags in generated cipher YAML |
+| gen_data_component (S6) | `build.extra_flags: ["-march=…"]` |
+| JIT (runtime) | Fingerprint seeds the policy; **CPUID at boot still gates** AVX-512/SVE emission — build-time march and run-time detection are complementary, never substituted |
+
+Cache keys gain the CPU dimension: `(source hash, config hash, march/mtune, toolchain hash)`. Label taxonomy gains `isa/x86-64-v3` etc., so profiles can match on instruction level, not just vendor.
+
+---
+
+## 4. Native Image Footprint
+
+The CPU declaration now feeds a **footprint budget** that is a build gate, not an aspiration.
+
+```yaml
+image:
+  footprint:
+    max_mb: 250                  # S9 fails with typed error if exceeded
+    kernel_modules: localmod     # localmod | whitelist | all
+    lsmod_source: fingerprints/workstation.lsmod   # captured by detection utility
+    strip: true
+    lto: thin                    # kernel thin-LTO (clang) where supported
+    kernel_compress: zstd
+    initramfs: minimal           # only fingerprint drivers + registry + integrity DB
+    squashfs_compress: zstd
+```
+
+The big lever is `make LSMOD=… localmodconfig` — the kernel's own mechanism for trimming a config to the modules actually loaded on the target machine, driven here by the fingerprint's `lsmod` capture instead of the build host. Combined with the driver whitelist, this is what turns a distro-scale kernel into your documented ~28 MB class kernel.
+
+**Realistic budget (workstation, embedded Python, no JVM):**
+
+| Artifact | Budget |
+|---|---|
+| vmlinuz (trimmed, zstd) | ~9 MB |
+| Modules (localmod-pruned, signed) | ~20 MB |
+| Initramfs (minimal) | ~10 MB |
+| Supervisor + cppux + AOT `.cx` + plugins + fonts/icons | ~55 MB |
+| Python embedded + vendored wheels | ~15 MB |
+| **ISO (squashfs/zstd)** | **~90–130 MB** |
+
+Kiosk without Python/JVM lands ~60–80 MB. S9 measures actual sizes, writes them per-component into the manifest, and fails the build if `max_mb` is breached — the same typed-failure discipline as the dependency contract.
+
+---
+
+## 5. The ISO: Native Entry + Portable Fallback + CPU Guard
+
+A `-march=x86-64-v3` kernel will not boot on a v2 machine — it dies on an illegal instruction before it can explain itself. gen_kernel handles this explicitly:
+
+```yaml
+image:
+  media: iso
+  boot_entries:
+    - { name: "LOWL (native, x86-64-v3)", kernel: native, default: true }
+    - { name: "LOWL (portable fallback)", kernel: generic }   # second S3 pass, GENERIC_CPU
+  cpu_guard: enforce             # initramfs init checks CPUID vs manifest.isa_level
+                                 # before exec supervisor → clean diagnostic, not a crash
+  assemble_via: gen_desktop      # gen-desktop image --kernel-manifest …
+```
+
+The handoff contract grows three fields, and the ISO name carries the CPU:
+
+```json
+{ "kernel": { "…": "…" },
+  "cpu": { "march": "alderlake", "mtune": "alderlake", "isa_level": "x86-64-v3" },
+  "footprint": { "total_bytes": 118437888, "per_component": { "vmlinuz": 9437184, "…": 0 } },
+  "fallback_kernel": { "path": "cas/…/vmlinuz-generic", "sha256": "…" } }
+```
+
+```bash
+gen_kernel chain os.yaml --download        # S0–S9, CPU resolved from fingerprint
+# → build/lowl-workstation-alderlake.iso   (native default entry + fallback + guard)
+```
+
+**Stage table delta:** S0 resolves `target.cpu` → march/mtune/Kconfig/flags for all factories; S2 adds the Kconfig CPU choice + `localmodconfig`; S3 adds KCFLAGS and the optional fallback-kernel pass; S5 compiles `.cx`/`.ps` and stages Python; S9 enforces the footprint gate and emits the dual-entry ISO. Everything else — PGP-verified fetch, fragment merge, module signing, sealed manifest — is unchanged from v1.
+
+Ready to fold this into the M1 implementation: the schema validator gains the `.ps`-mode rule, the march resolver, and the footprint gate as its three new test cases. Which machine's fingerprint do we capture first — the workstation, or your daily laptop?
+
+This is **gen_kernel schema v1.2**, moving from architecture into the concrete factory chain. By integrating the **LOWL Platform**, the **Hybrid Multi-Language JIT**, the **AIR Executable Format**, and the **WebTable/GenContainer** database models from your documentation, we can now define exactly how the kernel, the web server, and the polyglot runtimes are compiled, sealed, and packaged into the native ISO.
+
+Here is the continuation of the `gen_kernel` blueprint, focusing on the **AIR/JIT integration**, the **`gen_webserver` publishing container**, and the **Python orchestrator skeleton**.
+
+---
+
+## 1. The Hybrid JIT & AIR Packaging (Stage S5 Extension)
+
+Your *Hybrid Computer Language Parser* document describes a JIT that auto-detects C, C++, Python, Go, JS, etc., and emits native x86-64/ARM64/RISC-V. In the `gen_kernel` pipeline, we don't just ship the JIT interpreter; we use it at **build time** to pre-compile the OS's core scripts into the **AIR (Object-Based Executable) format**, and then embed the JIT into the `lowl_supervisor` for runtime user scripts.
+
+```yaml
+runtimes:
+  hybrid_jit:
+    enabled: true
+    engine: lowl_multi_lang_jit
+    target_arch: x86_64           # Resolved from target.cpu
+    simd_features: [AVX2, SSE42]  # Resolved from hardware fingerprint
+    optimization_level: O2        # O0, O1, O2, O3, Os, Oz
+    
+    # Pre-compile core OS scripts into AIR containers at build time
+    air_packages:
+      - name: lowl_core
+        source: scripts/core/*.lowl
+        output: build/air/lowl_core.air
+        sign: true                # Signed via genetic_cipher
+      - name: system_services
+        source: scripts/services/*.py   # Python parsed by Hybrid JIT
+        output: build/air/services.air
+        
+    # Box type and object registry configuration
+    object_model:
+      unmangled_names: true       # Human-readable AIR symbols
+      versioning: semantic        # Major.Minor.Patch.Build
+      late_binding: true          # OOXF format support
+```
+
+**How it works in the pipeline:**
+1. **S5 (Runtimes)** invokes the Hybrid JIT compiler on the `scripts/` directory.
+2. The JIT parses Python, LOWL, or JS, generates the AST, applies the `Optimizer` (constant folding, SIMD vectorization), and emits native machine code via the `X86_64Encoder`.
+3. The output is packaged into `.air` containers (which include the index, bytecode, signatures, and Organic Codec compression).
+4. These `.air` files are placed into the `initramfs` or rootfs, ready to be memory-mapped and executed by the System JIT at boot without runtime compilation overhead.
+
+---
+
+## 2. `gen_webserver`: The Publishing Container & Script Registry
+
+You requested a web server that acts as a publishing container, utilizing `gen_container` (MapDB/WebTableSystem) for data services, and a JIT tailored for running scripts from a database-backed source tree. This is the **Grocery Store / AI Writing Assistant** model applied to the OS layer.
+
+```yaml
+services:
+  gen_webserver:
+    definition: components/webserver.yaml  # Built via gen_data_component
+    engine: lowl_http_server
+    tls:
+      cert: vault://certs/server.crt
+      key: vault://certs/server.key
+      
+    # The Script Registry (Database-backed, approval workflow)
+    script_registry:
+      backend: gen_container            # Uses WebTableSystem / MapDB
+      database_path: /var/lib/lowl/scripts.db
+      require_signature: true           # Scripts must be signed to execute
+      hot_reload: true                  # JIT recompiles on DB update
+      
+    # Publishing & Routing (Compiled via DQAL / Transform Container)
+    routes:
+      - path: "/"
+        handler: scripts/index.lowl     # JIT compiled to native
+      - path: "/api/data"
+        handler: scripts/query.dqal     # Database Query & Analysis Lang
+        sandbox: read_only              # Landlock + Seccomp profile
+        
+    # Hybrid Protocol Support
+    protocols: [http, h2, websocket, srsp]
+    
+    # Data Transform & Templating
+    transforms:
+      engine: organic_codec             # For image/asset compression
+      template_cache: true              # Caches HTML/JSON transforms
+```
+
+**The Security & Execution Model:**
+When a request hits `/api/data`, the `gen_webserver` doesn't interpret a string. It looks up the compiled AIR object in the `script_registry` (backed by `WebTableSystem`). The JIT's `CallRegistry` maps the HTTP request to the native function pointer. If an admin uploads a new script to the database, the `System JIT` compiles it in the background, verifies the `genetic_cipher` signature, and hot-swaps the route without dropping connections.
+
+---
+
+## 3. The Python Orchestrator: `gen_kernel.py` (M1 Implementation)
+
+This is the actual Python skeleton for the factory chain. It adopts the **gen-desktop dependency contract** (exit code 10 for missing deps, explicit `--download` authorization) and uses `kconfiglib` for object-oriented kernel configuration.
+
+```python
+#!/usr/bin/env python3
+"""
+gen_kernel.py - The YAML-driven OS Build Factory
+Part of the LOWL Software Printing Service pipeline.
+"""
+
+import sys
+import os
+import yaml
+import json
+import hashlib
+import subprocess
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+# Import gen-desktop dependency contract conventions
+EXIT_OK = 0
+EXIT_VALIDATION = 1
+EXIT_CLI = 2
+EXIT_COMPILE = 4
+EXIT_MISSING_DEP = 10 
+
+@dataclass
+class BuildContext:
+    spec: dict
+    cas_dir: Path
+    download_allowed: bool
+    fingerprint: dict
+    resolved_cpu: dict
+
+class Stage:
+    def __init__(self, name: str):
+        self.name = name
+    def cache_key(self, ctx: BuildContext) -> str: ...
+    def run(self, ctx: BuildContext, inputs: dict) -> dict: ...
+
+class S0_Resolve(Stage):
+    def __init__(self): super().__init__("resolve")
+    def run(self, ctx: BuildContext, inputs: dict) -> dict:
+        # Merge base YAML + label-matched profiles + hardware fingerprint
+        # Resolve target.cpu -> march, mtune, Kconfig flags
+        print("[S0] Resolving profiles and hardware fingerprint...")
+        ctx.resolved_cpu = resolve_cpu_target(ctx.spec, ctx.fingerprint)
+        return {"spec_hash": hash_dict(ctx.spec)}
+
+class S1_Fetch(Stage):
+    def __init__(self): super().__init__("fetch")
+    def run(self, ctx: BuildContext, inputs: dict) -> dict:
+        # Fetch Linux kernel tarball, verify PGP (WKD), unpack to CAS
+        print("[S1] Fetching and verifying kernel source...")
+        kernel = ctx.spec['kernel']
+        version = kernel.get('version', '6.18.68') # Default to current LTS
+        tarball = f"linux-{version}.tar.xz"
+        
+        # Implementation of PGP verify + sha256 cross-check goes here
+        src_dir = ctx.cas_dir / f"src/linux-{version}"
+        return {"source_dir": str(src_dir), "version": version}
+
+class S2_Configure(Stage):
+    def __init__(self): super().__init__("configure")
+    def run(self, ctx: BuildContext, inputs: dict) -> dict:
+        # Use kconfiglib to merge fragments, apply symbols, validate
+        print("[S2] Generating .config via kconfiglib...")
+        src_dir = inputs["source_dir"]
+        
+        # Apply CPU specific Kconfig (e.g., CONFIG_X86_NATIVE_CPU or graysky2 patch)
+        cpu_flags = ctx.resolved_cpu.get('kconfig_flags', [])
+        
+        # Run olddefconfig, save defconfig
+        config_hash = hashlib.sha256(open(f"{src_dir}/.config", "rb").read()).hexdigest()
+        return {"config_hash": config_hash, "source_dir": src_dir}
+
+class S5_HybridJIT(Stage):
+    def __init__(self): super().__init__("hybrid_jit")
+    def run(self, ctx: BuildContext, inputs: dict) -> dict:
+        # Compile LOWL/Python/JS scripts into AIR containers
+        print("[S5] Compiling Hybrid JIT scripts to AIR format...")
+        air_dir = ctx.cas_dir / "air"
+        air_dir.mkdir(exist_ok=True)
+        
+        # Invoke lowlc / Hybrid JIT compiler
+        # lowlc --target x86_64 --simd AVX2 -O2 scripts/core.lowl -o air/core.air
+        return {"air_dir": str(air_dir)}
+
+class S9_Image(Stage):
+    def __init__(self): super().__init__("image")
+    def run(self, ctx: BuildContext, inputs: dict) -> dict:
+        # Handoff to gen-desktop image assembly
+        print("[S9] Assembling ISO via gen-desktop...")
+        # gen-desktop image --kernel-manifest build/kernel_artifact.json
+        return {"iso_path": "build/lowl-workstation.iso"}
+
+def resolve_cpu_target(spec: dict, fingerprint: dict) -> dict:
+    """Translates target.cpu into compiler and kernel flags"""
+    cpu = spec.get('target', {}).get('cpu', {})
+    march = cpu.get('march', 'auto')
+    
+    if march == 'auto' and fingerprint:
+        march = fingerprint.get('cpu', {}).get('march', 'x86-64-v3')
+        
+    # Map to KCFLAGS and CXXFLAGS
+    return {
+        "march": march,
+        "cflags": f"-march={march} -mtune={march} -O2",
+        "kconfig_flags": ["CONFIG_GENERIC_CPU3"] if "v3" in march else []
+    }
+
+def hash_dict(d: dict) -> str:
+    return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()
+
+def main():
+    if len(sys.argv) < 2:
+        print("Usage: gen_kernel.py <os.yaml> [--download]")
+        sys.exit(EXIT_CLI)
+        
+    yaml_path = sys.argv[1]
+    download_allowed = "--download" in sys.argv
+    
+    with open(yaml_path) as f:
+        spec = yaml.safe_load(f)
+        
+    # Load hardware fingerprint if specified
+    fp_path = spec.get('target', {}).get('fingerprint')
+    fingerprint = {}
+    if fp_path and os.path.exists(fp_path):
+        with open(fp_path) as f:
+            fingerprint = yaml.safe_load(f)
+            
+    ctx = BuildContext(
+        spec=spec,
+        cas_dir=Path.home() / ".cache/gen_kernel/cas",
+        download_allowed=download_allowed,
+        fingerprint=fingerprint,
+        resolved_cpu={}
+    )
+    ctx.cas_dir.mkdir(parents=True, exist_ok=True)
+    
+    # The Stage DAG
+    pipeline = [
+        S0_Resolve(),
+        S1_Fetch(),
+        S2_Configure(),
+        S5_HybridJIT(),
+        S9_Image()
+    ]
+    
+    inputs = {}
+    for stage in pipeline:
+        print(f"\n{'='*20} Running {stage.name} {'='*20}")
+        inputs = stage.run(ctx, inputs)
+        
+    print("\n[SUCCESS] gen_kernel pipeline complete.")
+    sys.exit(EXIT_OK)
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## 4. The Hardware Fingerprint Utility (`lowl_fingerprint.lowl`)
+
+To feed the `gen_kernel` pipeline, the user runs a minimal LOWL script on their *current* machine (Windows/Linux/macOS) to generate the `fingerprint.yaml`. This script uses the LOWL Hardware Abstraction objects.
+
+```lowl
+// fingerprint_generator.lowl
+import lowl.system.hardware.cpu
+import lowl.system.hardware.gpu
+import lowl.system.hardware.pci
+import lowl.filesystem.File
+
+let cpu = lowl.system.hardware.cpu.get_info()
+let gpus = lowl.system.hardware.gpu.list_devices()
+let pci = lowl.system.hardware.pci.scan()
+
+let fingerprint = {
+    "apiVersion": "genkernel/v1",
+    "kind": "hardware_fingerprint",
+    "metadata": {
+        "name": cpu.model,
+        "hash": lowl.utils.hash.sha256(cpu.model + pci.to_string())
+    },
+    "cpu": {
+        "vendor": cpu.vendor,
+        "model": cpu.model,
+        "cores": cpu.cores,
+        "threads": cpu.threads,
+        "march": detect_march(cpu.instruction_sets), // e.g., "alderlake" or "x86-64-v3"
+        "simd": cpu.instruction_sets,
+        "hfi": cpu.has_feature("HFI")
+    },
+    "gpu": gpus.map(func(g) {
+        return {"vendor": g.vendor, "model": g.model, "vram_mb": g.vram}
+    }),
+    "accel": detect_npu(pci) // Intel IVPU, AMD XDNA, etc.
+}
+
+lowl.filesystem.File.write("fingerprint.yaml", lowl.utils.yaml.stringify(fingerprint))
+print("Hardware fingerprint saved to fingerprint.yaml")
+```
+
+## Next Steps for M1 (Milestone 1)
+
+We now have the complete architectural bridge between:
+1. **The YAML Schema** (defining the OS, CPU, JIT, and Web Server).
+2. **The Python Orchestrator** (`gen_kernel.py` executing the DAG).
+3. **The LOWL/Hybrid JIT** (compiling the OS logic into AIR).
+4. **The Hardware Fingerprint** (driving the native CPU footprint).
