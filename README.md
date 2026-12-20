@@ -1,2132 +1,788 @@
-
 # gen_kernel
 
-### YAML-Driven Operating System Engineering, Kernel Orchestration, Runtime Integration, and Reproducible Image Generation
+**A YAML-driven OS build factory — one definition in, a verified kernel, signed modules, a tailored desktop, and bootable media out.**
 
+![Status](https://img.shields.io/badge/status-prototype%20%2F%20alpha-orange)
+![Version](https://img.shields.io/badge/version-1.4.0-blue)
+![Schema](https://img.shields.io/badge/schema-genkernel%2Fv1.3-yellow)
+![Python](https://img.shields.io/badge/python-3.9%2B-3776AB?logo=python&logoColor=white)
+![PyYAML](https://img.shields.io/badge/PyYAML-6.0-green)
+![kconfiglib](https://img.shields.io/badge/kconfiglib-optional-lightgrey)
+![Linux Kernel](https://img.shields.io/badge/linux--kernel-6.18%20LTS-FCC624?logo=linux&logoColor=black)
+![Arch](https://img.shields.io/badge/arch-x86__64%20%7C%20aarch64-informational)
+![eBPF](https://img.shields.io/badge/eBPF-sched__ext-9cf)
+![C++](https://img.shields.io/badge/C%2B%2B-20%20(downstream)-00599C?logo=cplusplus&logoColor=white)
+![Crypto](https://img.shields.io/badge/crypto-genetic__cipher-8A2BE2)
+![Safety](https://img.shields.io/badge/block--device%20writes-none-success)
+![License](https://img.shields.io/badge/license-MIT-lightgrey)
+![PRs](https://img.shields.io/badge/PRs-welcome-brightgreen)
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
----
-
-## 1. Overview
-
-**gen_kernel** is a declarative operating-system construction and kernel orchestration system.
-
-Instead of manually maintaining separate scripts for kernel configuration, compiler selection, hardware tuning, runtime installation, service integration, boot configuration, and image generation, gen_kernel brings these operations together under a single YAML-driven build definition.
-
-The objective is to make an operating-system build describable, repeatable, verifiable, and portable.
-
-A build begins with a YAML document describing the intended machine, kernel profile, CPU architecture, hardware capabilities, runtime environment, services, security requirements, and deployment target.
-
-gen_kernel interprets that document and constructs a build plan.
-
-The build system then resolves the selected profile, fingerprints the target hardware, configures the kernel, verifies source acquisition, manages build dependencies, compiles the required components, assembles runtime packages, and produces a signed artifact set.
-
-The resulting artifacts can be handed to **gen_desktop** for final desktop or device-image assembly.
-
-### Core objectives
-
-- Declarative YAML operating-system configuration.
-- Label-selected kernel and hardware profiles.
-- Hardware fingerprinting and capability detection.
-- CPU-specific compiler and optimization resolution.
-- Linux kernel configuration through kconfiglib.
-- Cryptographically verified source acquisition.
-- Content-addressed build caching.
-- Reproducible build outputs.
-- eBPF and sched_ext integration.
-- Hybrid JIT and AIR runtime packaging.
-- Native and portable CPU boot entries.
-- Kernel and image footprint enforcement.
-- Signed artifact delivery.
-- Integration with LOWL, genetic_cipher, gen_data_component, gen_container, gen_desktop, and gen_webserver.
-
-The design separates operating-system orchestration from application generation, encryption, language compilation, data services, and desktop presentation.
+By **Anthony Matarazzo** · (c) 2026 · MIT
 
 ---
 
-## 2. The gen_kernel Architecture
-
-gen_kernel is not intended to become one enormous compiler or one monolithic operating-system framework.
-
-It is the orchestration layer connecting specialized systems.
-
-The YAML configuration describes the intended system. gen_kernel resolves that configuration into a build graph and delegates specialized work to the appropriate subsystem.
-
-### System architecture
-
-```
-flowchart TD
-    YAML["gen_kernel.yaml"] --> PARSER["YAML Configuration Parser"]
-    PARSER --> VALIDATOR["Schema Validation"]
-    VALIDATOR --> PROFILE["Profile and Label Resolver"]
-    PROFILE --> HARDWARE["Hardware Fingerprinting"]
-    HARDWARE --> CPU["CPU and Compiler Resolution"]
-    CPU --> PLAN["Build Graph and Dependency Planner"]
-
-    PLAN --> SOURCE["Verified Source Acquisition"]
-    PLAN --> KCONFIG["Linux Kconfig / kconfiglib"]
-    PLAN --> LOWL["LOWL Compiler and AIR"]
-    PLAN --> SERVICES["System Services"]
-    PLAN --> RUNTIME["Runtime and JIT Packages"]
-
-    SOURCE --> CACHE["Content-Addressed Cache"]
-    KCONFIG --> CACHE
-    LOWL --> CACHE
-    SERVICES --> CACHE
-    RUNTIME --> CACHE
-
-    CACHE --> REPRO["Reproducible Build Validation"]
-    REPRO --> ARTIFACTS["Artifact Generation"]
-    ARTIFACTS --> SIGN["Artifact Signing and Verification"]
-    SIGN --> DESKTOP["gen_desktop Image Assembly"]
-    DESKTOP --> IMAGE["Bootable System Image"]
-```
-
-### 2.1 Configuration parser
-
-The parser reads the YAML document and constructs an internal configuration model.
-
-Its responsibilities include:
-
-- Loading the configuration file.
-- Resolving defaults.
-- Checking required fields.
-- Validating data types.
-- Checking supported enumeration values.
-- Resolving references to profiles and labels.
-- Detecting contradictory settings.
-- Producing a normalized build configuration.
-
-The parser should not perform compilation itself. It creates the validated description that the build planner consumes.
-
-### 2.2 Schema validation
-
-Configuration validation is separate from execution.
-
-A configuration may be syntactically valid YAML but still describe an impossible build.
-
-Examples include:
-
-- Selecting an unsupported CPU architecture.
-- Requesting an unavailable compiler target.
-- Enabling a kernel feature that conflicts with another selected feature.
-- Requesting a runtime package that has no compatible target.
-- Selecting a boot entry for an architecture that was not built.
-- Defining an image footprint smaller than the mandatory artifact set.
-
-Validation should detect these problems before expensive build stages begin.
-
-### 2.3 Profile and label resolution
-
-Profiles allow a system to be described by its intended role rather than by hundreds of individual compiler and kernel options.
-
-A label can identify a particular build class, such as:
-
-- `desktop`
-- `workstation`
-- `server`
-- `embedded`
-- `portable`
-- `development`
-- `low-footprint`
-- `realtime`
-
-Labels select or contribute configuration profiles. The final resolved configuration should record which labels and profiles contributed each setting.
-
-When multiple profiles define the same option, gen_kernel needs a deterministic precedence rule. A recommended order is:
-
-1. Built-in defaults.
-2. Base profile.
-3. Selected role profiles.
-4. Hardware-specific profile.
-5. Explicit configuration overrides.
-
-Conflicting values should be reported, not silently resolved without an audit trail.
-
-### 2.4 Hardware fingerprinting
-
-Hardware fingerprinting identifies the capabilities of the target system.
-
-The fingerprint can include:
-
-- CPU vendor and family.
-- CPU model and stepping.
-- Instruction-set extensions.
-- Core and thread counts.
-- Memory capacity.
-- Graphics capabilities.
-- Storage interfaces.
-- Network interfaces.
-- Platform firmware and boot capabilities.
-
-The fingerprint is used to select a compatible kernel profile and determine compiler settings.
-
-Hardware detection should be separated from the build host's identity. A cross-build must be able to describe the intended target machine even when the build runs on a different computer.
-
-The hardware profile should therefore support both detected and explicitly declared target information.
-
-### 2.5 CPU-specific compiler resolution
-
-gen_kernel resolves CPU-specific compiler options rather than assuming that every system should use the same optimization flags.
-
-The principal settings are:
-
-- `march`: the target instruction-set architecture.
-- `mtune`: scheduling and optimization tuning.
-- Target architecture and ABI.
-- Required compiler and linker versions.
-- Optional architecture-specific feature policies.
-
-The resolver should distinguish between a native CPU build and a portable build.
-
-A native build can target the detected CPU's capabilities.
-
-A portable build must use a conservative instruction-set baseline that is supported across the intended deployment range.
-
-The system should never select a CPU feature merely because the build host supports it when the target hardware does not.
-
-### 2.6 Linux kernel configuration
-
-Linux kernel configuration is handled through kconfiglib.
-
-The configuration layer provides:
-
-- Kernel source version selection.
-- Architecture selection.
-- Kernel configuration fragments.
-- Explicit kernel symbols.
-- Required and forbidden configuration values.
-- Dependency validation.
-- Final `.config` generation.
-- Configuration provenance.
-
-The generated configuration should be reproducible from the YAML definition, selected profile, kernel source revision, and configuration fragments.
-
-### 2.7 Verified source acquisition
-
-Source acquisition is part of the trusted build process.
-
-gen_kernel should verify source provenance before using acquired material.
-
-The intended process is:
-
-1. Resolve the source URL and revision.
-2. Download or retrieve the source archive.
-3. Verify its expected digest.
-4. Verify the associated PGP signature where provided.
-5. Record the signing identity and verification result.
-6. Reject invalid or untrusted source material according to policy.
-7. Store the verified source in the content-addressed cache.
-
-A checksum verifies content identity. A valid signature establishes that the content was signed by a trusted key. These are different checks and should not be treated as interchangeable.
-
-### 2.8 Content-addressed build caching
-
-Build caching avoids repeating work when the inputs to a build stage have not changed.
-
-A cache key should be derived from the complete effective inputs, including:
-
-- Source content digest.
-- Source revision.
-- Compiler identity and version.
-- Target architecture.
-- CPU optimization settings.
-- Kernel configuration.
-- Build flags.
-- Dependency identities.
-- Relevant environment settings.
-- Build-stage implementation version.
-
-The cache must not reuse an artifact merely because its filename matches an earlier artifact.
-
-A content-addressed cache should use the identity of the complete build inputs.
-
-### 2.9 Reproducible builds
-
-A reproducible build aims to produce equivalent artifacts when the same declared inputs are built again under the same defined environment.
-
-gen_kernel should control or record:
-
-- Source revisions.
-- Toolchain versions.
-- Build flags.
-- Configuration fragments.
-- Environment variables.
-- Build timestamps where controllable.
-- Locale and timezone.
-- Archive ordering.
-- File ownership and permissions.
-- Generated metadata.
-- Dependency versions.
-
-Build records should distinguish between:
-
-- Identical input configuration.
-- Identical source and toolchain inputs.
-- Byte-for-byte identical output.
-- Functionally equivalent output.
-
-These are different levels of reproducibility.
-
-### 2.10 eBPF and sched_ext
-
-The architecture includes eBPF and sched_ext as optional kernel capabilities.
-
-These integrations can support:
-
-- Extensible kernel-side instrumentation.
-- Performance monitoring.
-- Scheduling experimentation.
-- Custom scheduling policies.
-- System observability.
-- Specialized workload management.
-
-They must remain subject to kernel configuration, verifier rules, kernel compatibility, and the security policy of the target system.
-
-They are not mandatory components of every build.
-
-### 2.11 Hybrid JIT and AIR packaging
-
-The runtime architecture supports a combination of native execution and portable intermediate representations.
-
-LOWL and AIR provide the systems-language and portable execution foundation.
-
-The intended model allows a system to package:
-
-- Native machine-code components.
-- Architecture-specific runtime components.
-- Portable AIR modules.
-- JIT-enabled runtime components.
-- Interpreter or fallback execution components where supported.
-
-A hybrid package can contain a native implementation for a known CPU family and a portable representation for other compatible targets.
-
-The boot and runtime configuration determines which implementation is selected.
-
-### 2.12 Native and portable boot entries
-
-A system can provide more than one boot entry.
-
-A native entry can select an optimized kernel and runtime for a particular CPU class.
-
-A portable entry can select a conservative build intended to operate on a wider range of compatible CPUs.
-
-Each entry should declare its kernel artifact, initramfs, command line, architecture, and compatibility requirements.
-
-The boot configuration should not assume that a native build can run on every machine.
-
-### 2.13 Image footprint enforcement
-
-The system can enforce size budgets for the generated artifacts and final image.
-
-Footprint controls can cover:
-
-- Kernel image.
-- Initramfs.
-- Runtime packages.
-- System services.
-- Desktop assets.
-- Bootloader assets.
-- Combined image size.
-
-A build that exceeds a mandatory limit should fail or produce an explicit policy violation.
-
-The size report should identify which artifacts contribute to the total.
-
-### 2.14 Signed artifact delivery
-
-The final artifact set should be accompanied by metadata describing:
-
-- Artifact names.
-- Artifact digests.
-- Target architecture.
-- Kernel version.
-- Build profile.
-- Source revisions.
-- Toolchain identity.
-- Build configuration digest.
-- Signature and verification information.
-
-Artifact signing provides a verifiable delivery boundary.
-
-Signing keys should be managed separately from ordinary build configuration. Private signing material should never be embedded in a public YAML file or stored in a build cache.
+> ## ⚠️ Prototype — not production software
+>
+> `gen_kernel` is a **working prototype and reference implementation**. It builds real kernels
+> and produces real bootable images, but it has **not** been through hardware-matrix testing,
+> failure-mode analysis, security review, or release engineering.
+>
+> **Do not deploy this to medical, industrial, automotive, financial, aviation, or any
+> safety- or compliance-regulated system.** Those deployments require certification work this
+> repository does not provide. See [Corporate publishing](#corporate-publishing--production-readiness)
+> for the concrete gap list.
+>
+> Every claim in this README is scoped to what the code actually does. Where a capability is
+> delegated to another tool or not yet implemented, it says so.
 
 ---
 
-## 3. Relationship to the Other Systems
+## Table of contents
 
-gen_kernel coordinates the operating-system build. The other systems retain their own responsibilities.
-
-```
-flowchart TB
-    GK["gen_kernel"]
-    GC["genetic_cipher / gcgen"]
-    LOWL["LOWL"]
-    GDC["gen_data_component"]
-    GCONT["gen_container"]
-    GD["gen_desktop / CPPUX"]
-    GWS["gen_webserver"]
-
-    GK --> GC
-    GK --> LOWL
-    GK --> GDC
-    GK --> GCONT
-    GK --> GD
-    GK --> GWS
-```
-
-### genetic_cipher and gcgen
-
-`genetic_cipher` provides cryptographic facilities and sealed component support.
-
-`gcgen` generates security-enabled components, libraries, interfaces, and tooling.
-
-Their responsibilities include:
-
-- Authenticated encryption.
-- Sealed component packaging.
-- Encrypted configuration or payload storage.
-- Component interface generation.
-- C and C++ integration.
-- Python and C++ client interfaces.
-
-gen_kernel can consume signed or sealed artifacts produced by these tools.
-
-Kernel-native module signing remains a separate trust mechanism. Encryption of a build manifest does not replace kernel module signature verification.
-
-### LOWL
-
-LOWL provides systems-language compilation and execution infrastructure.
-
-Its role includes:
-
-- Systems-oriented compilation.
-- Target-specific code generation.
-- AIR production and consumption.
-- Architecture-specific compilation.
-- Runtime integration.
-- Native and portable execution paths.
-
-gen_kernel selects the LOWL target and packages the resulting artifacts. LOWL remains responsible for language compilation.
-
-### gen_data_component
-
-`gen_data_component` produces system services and data-oriented components.
-
-gen_kernel can select these components for inclusion in a system image.
-
-The component should expose a stable interface and declare its dependencies, target architecture, runtime requirements, and packaging metadata.
-
-### gen_container
-
-`gen_container` provides RAM-backed and persistent data services.
-
-It can be integrated into system services that require:
-
-- Fast in-memory storage.
-- Persistent data management.
-- Container-backed data access.
-- Service-level data exchange.
-
-gen_kernel is responsible for selecting and packaging the required services, not reimplementing the container engine.
-
-### gen_desktop and CPPUX
-
-`gen_desktop` and CPPUX provide the native desktop and device-interface layer.
-
-They can produce:
-
-- Desktop environments.
-- Kiosk interfaces.
-- Device control panels.
-- Widgets and dashboards.
-- Native interface packages.
-- Bootable image assembly.
-
-gen_kernel supplies the kernel, runtime, services, and verified artifacts.
-
-gen_desktop performs the final desktop or device-image assembly.
-
-This separation prevents duplicate image-building logic and keeps kernel orchestration independent from presentation-layer packaging.
-
-### gen_webserver
-
-`gen_webserver` supplies web-facing application and networking services.
-
-Its possible integration points include:
-
-- Networking services.
-- Application publishing.
-- Script registries.
-- Web application hosting.
-- Service communication.
-- Management interfaces.
-
-gen_kernel determines whether these services belong in a particular system profile and packages their required components.
+- [What it does](#what-it-does)
+- [Why](#why)
+- [The factory chain](#the-factory-chain)
+- [Requirements](#requirements)
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Samples](#samples)
+- [Command reference](#command-reference)
+- [Stage pipeline](#stage-pipeline)
+- [Security model](#security-model)
+- [Exit codes and diagnostics](#exit-codes-and-diagnostics)
+- [Honest boundaries](#honest-boundaries)
+- [Testing status](#testing-status)
+- [Repository layout](#repository-layout)
+- [Roadmap](#roadmap)
+- [Further development possibilities](#further-development-possibilities)
+- [Corporate publishing / production readiness](#corporate-publishing--production-readiness)
+- [Contributing](#contributing)
+- [License](#license)
 
 ---
 
-## 4. Configuration: gen_kernel.yaml
+## What it does
 
-The YAML file is the primary declarative input to gen_kernel.
+`gen_kernel.py` is a single-file Python orchestrator that turns **one declarative YAML system
+definition** into a hardware-tailored operating system build.
 
-It defines what system should be produced, not the imperative sequence of shell commands required to produce it.
+```
 
-A configuration is divided into logical sections:
+system.yaml ──▶ resolve ──▶ fetch ──▶ configure ──▶ build ──▶ sign
+│          │         │           │         │        │
+labels +   kernel.org  Kconfig     make      modules  handoff
+profiles + PGP/WKD     object      -march    signed   directory
+fingerprint verify     model                          │
+▼
+runtimes ──▶ components ──▶ desktop ──▶ image
+│             │              │          │
+.cx/.ps/.py   gen_data_      gen_       ISO + qcow2
+.lowl/eBPF    component      desktop    vmdk/vdi/vhdx
 
-| Section           | Responsibility                             |
-| ----------------- | ------------------------------------------ |
-| `schema`          | Configuration version                      |
-| `system`          | System identity and release                |
-| `profiles`        | Reusable system profiles                   |
-| `labels`          | Role-based selection                       |
-| `target`          | Target platform and architecture           |
-| `hardware`        | CPU, memory, graphics, storage, networking |
-| `kernel`          | Linux source and configuration             |
-| `toolchain`       | Compiler and linker selection              |
-| `sources`         | Verified source acquisition                |
-| `cache`           | Content-addressed build cache              |
-| `reproducibility` | Deterministic build controls               |
-| `services`        | System services and components             |
-| `runtimes`        | Native and portable execution environments |
-| `jit`             | JIT policy and target selection            |
-| `ebpf`            | eBPF and sched_ext integration             |
-| `boot`            | Boot entries and initramfs                 |
-| `footprint`       | Artifact and image size limits             |
-| `artifacts`       | Packaging and output metadata              |
-| `signing`         | Artifact signing and verification          |
-| `desktop`         | gen_desktop handoff                        |
-| `build`           | Build-stage selection and execution        |
+```
+
+Concretely, it:
+
+- **Resolves** label-selected profiles against a hardware fingerprint and derives the target
+  CPU microarchitecture (`-march`, `-mtune`, Kconfig CPU choice) — never from the build host.
+- **Fetches and cryptographically verifies** a Linux kernel from kernel.org (PGP against the
+  uncompressed tar, signer fingerprint allowlist, WKD key import, EOL rejection).
+- **Configures the kernel as an object model**, not as text: base defconfig → fragment merge →
+  symbol edits → `olddefconfig` → optional `localmodconfig` trim → a require/forbid validation
+  gate that names unmet dependencies → `savedefconfig`.
+- **Builds and signs** the kernel and every module (`scripts/sign-file`, ECDSA P-384 by default),
+  plus an optional portable fallback kernel for the second boot entry.
+- **Stages runtimes**: CXScript `.cx`, VM-only `.ps`, Python, LOWL objects, eBPF programs, and a
+  `jlink`-minimised JVM.
+- **Builds service components** through `gen_data_component.py` and seals sensitive ones with
+  `gcgen.py`.
+- **Materialises connectivity** — cloud storage, databases, accounts — as *references*, never
+  secrets, with first-boot vault provisioning.
+- **Emits a self-contained handoff directory** (`kernel-out/` + `kernel_manifest.json`) that is
+  the only interface downstream consumers see.
+- **Hands off to the desktop styler** and produces **ISO and VM images**, enforcing a footprint
+  budget and a CPU guard.
+
+It **never writes to a block device**. USB media creation is a separate, administrator-privileged
+process by design.
 
 ---
 
-## 5. Complete Reference YAML Configuration
+## Why
 
-The following is a comprehensive reference configuration illustrating the intended v0.1 configuration model.
+Two observations motivate the design.
 
-```
-schema:
-  name: gen_kernel
-  version: "0.1"
+**Source-built systems are fast; manual configuration is not maintainable.** A hand-tuned Gentoo
+kernel is noticeably quicker than a generic distribution kernel — because it is compiled for
+*your* CPU with *your* drivers and nothing else. But achieving that by editing strings in
+`menuconfig` and `/etc` takes hours and breaks silently. `gen_kernel` makes the same outcome
+declarative, validated, and cached: the tuning comes from a fingerprint, the configuration is a
+checked object model, and a content-addressed cache means each unique
+`(source, config, march, toolchain)` combination compiles exactly once.
 
-system:
-  name: "Example Operating System"
-  id: "example-os"
-  release: "1.0.0"
-  description: "Declarative Linux-based system"
-  vendor: "Example Organization"
-  labels:
-    - desktop
-    - workstation
-    - development
-
-profiles:
-  base:
-    description: "Common system foundation"
-    kernel: standard
-    runtimes:
-      - native
-      - air
-
-  desktop:
-    description: "Desktop-oriented system"
-    extends:
-      - base
-    services:
-      - system_manager
-      - network_manager
-      - gen_container
-      - gen_data_component
-      - gen_webserver
-
-  workstation:
-    description: "Development workstation"
-    extends:
-      - desktop
-    runtimes:
-      - native
-      - air
-      - python
-      - llvm
-
-  portable:
-    description: "Portable CPU baseline"
-    cpu:
-      march: generic
-      mtune: generic
-    boot_entry: portable
-
-labels:
-  available:
-    - desktop
-    - workstation
-    - server
-    - embedded
-    - portable
-    - development
-    - low-footprint
-
-  selected:
-    - desktop
-    - workstation
-
-target:
-  os: linux
-  architecture: x86_64
-  vendor: pc
-  abi: gnu
-  endian: little
-  cross_compile: false
-
-hardware:
-  detect: true
-  fingerprint: true
-
-  cpu:
-    vendor: auto
-    model: auto
-    cores: auto
-    threads: auto
-    features: auto
-    march: native
-    mtune: native
-    portable_baseline: generic
-
-  memory:
-    minimum_mb: 2048
-    recommended_mb: 8192
-
-  graphics:
-    detect: true
-    drivers:
-      - auto
-
-  storage:
-    detect: true
-    filesystems:
-      - ext4
-      - vfat
-
-  networking:
-    detect: true
-    drivers:
-      - auto
-
-kernel:
-  family: linux
-  version: "stable"
-  source:
-    url: "https://kernel.org/"
-    revision: "configured-revision"
-    archive_digest: ""
-    signature_required: true
-
-  architecture: x86_64
-
-  config:
-    backend: kconfiglib
-    base: "config/base.config"
-    fragments:
-      - "config/desktop.config"
-      - "config/security.config"
-
-    symbols:
-      CONFIG_64BIT: y
-      CONFIG_SMP: y
-      CONFIG_MODULES: y
-      CONFIG_BPF: y
-      CONFIG_BPF_SYSCALL: y
-
-    required:
-      - CONFIG_64BIT
-      - CONFIG_SMP
-
-    forbidden: []
-
-  modules:
-    build: true
-    external: []
-    signing_required: true
-
-toolchain:
-  compiler: gcc
-  linker: ld
-  make: make
-  minimum_versions:
-    gcc: "13"
-    binutils: "2.40"
-
-  cpu:
-    march: native
-    mtune: native
-
-  flags:
-    c: []
-    cxx: []
-    linker: []
-
-sources:
-  verification:
-    digest_required: true
-    pgp_required: true
-    trusted_keys: "keys/trusted-source-keys"
-
-  repositories:
-    - name: linux
-      url: "https://kernel.org/"
-      revision: "configured-revision"
-      signature_required: true
-
-cache:
-  enabled: true
-  backend: content-addressed
-  directory: ".gen_kernel/cache"
-  include:
-    - source_digest
-    - toolchain
-    - target
-    - kernel_config
-    - build_flags
-    - dependencies
-  verify_hits: true
-
-reproducibility:
-  enabled: true
-  deterministic_archives: true
-  fixed_timestamps: true
-  normalized_permissions: true
-  normalized_ownership: true
-  locale: "C"
-  timezone: "UTC"
-  record_toolchain: true
-  record_sources: true
-  compare_artifacts: true
-
-services:
-  enabled: true
-
-  components:
-    - name: gen_container
-      enabled: true
-      required: false
-
-    - name: gen_data_component
-      enabled: true
-      required: false
-
-    - name: gen_webserver
-      enabled: false
-      required: false
-
-  system:
-    manager: systemd
-    networking: auto
-    logging: auto
-
-runtimes:
-  enabled:
-    - native
-    - air
-
-  air:
-    enabled: true
-    portable: true
-    package: true
-
-  lowl:
-    enabled: true
-    targets:
-      - native
-      - air
-
-  python:
-    enabled: false
-
-  jvm:
-    enabled: false
-
-  msil:
-    enabled: false
-
-  llvm:
-    enabled: false
-
-jit:
-  enabled: true
-  mode: hybrid
-  native: true
-  air: true
-  fallback: true
-  cache: true
-
-ebpf:
-  enabled: true
-  bpf: true
-  bpf_syscall: true
-
-  sched_ext:
-    enabled: false
-    required: false
-
-boot:
-  bootloader: auto
-  default_entry: native
-  timeout: 5
-
-  entries:
-    - name: native
-      description: "CPU-optimized boot"
-      architecture: x86_64
-      cpu_profile: native
-      kernel: native
-      initramfs: auto
-      portable: false
-
-    - name: portable
-      description: "Portable CPU baseline"
-      architecture: x86_64
-      cpu_profile: generic
-      kernel: portable
-      initramfs: auto
-      portable: true
-
-footprint:
-  enabled: true
-  limits:
-    kernel_mb: 64
-    initramfs_mb: 256
-    runtime_mb: 1024
-    image_mb: 4096
-
-  on_exceed: fail
-
-artifacts:
-  output_directory: "dist"
-  formats:
-    - kernel
-    - initramfs
-    - manifest
-    - checksums
-
-  metadata:
-    include_configuration: true
-    include_sources: true
-    include_toolchain: true
-    include_hardware_profile: true
-
-signing:
-  enabled: true
-  mode: detached
-  algorithm: configured
-  key_reference: "GEN_KERNEL_SIGNING_KEY"
-  verify_after_signing: true
-  sign_manifest: true
-  sign_artifacts: true
-
-desktop:
-  enabled: true
-  generator: gen_desktop
-  handoff: true
-
-  include:
-    - kernel
-    - initramfs
-    - runtimes
-    - services
-    - boot_entries
-    - manifest
-
-  image:
-    assembly: external
-    output_directory: "desktop-output"
-
-build:
-  jobs: auto
-  clean: false
-  stages:
-    - validate
-    - profile
-    - hardware
-    - toolchain
-    - sources
-    - kernel_config
-    - kernel
-    - runtimes
-    - services
-    - boot
-    - footprint
-    - reproducibility
-    - artifacts
-    - signing
-    - desktop_handoff
-
-  stop_on_error: true
-  report: true
-```
-
-**Configuration note:** Values such as `configured-revision`, empty digests, and illustrative source locations must be replaced with real pinned source revisions and verified metadata before a production build. The exact accepted keys and enum values must be enforced by the versioned gen_kernel schema.
+**Operating systems should be manufactured, not shipped generic.** This is the *software
+printing* model: a hardware fingerprint plus a preference profile produces an image containing
+only the components that machine needs. `gen_kernel` is the build-execution layer of that
+service.
 
 ---
 
-## 6. YAML Section Reference
+## The factory chain
 
-This section explains the purpose of each configuration section and its individual options.
+`gen_kernel` is the orchestrator. It does not reimplement its siblings — it drives them.
 
-### 6.1 `schema`
+| Repository | Role | Invoked as |
+|---|---|---|
+| **gen_kernel** *(this repo)* | OS build orchestrator | `gen_kernel.py` |
+| [gen_desktop](https://github.com/amatarazzoconsulting/gen_desktop) | Desktop styler, compiler, packager, image assembler | `gen_desktop.py` |
+| [gen_data_component](https://github.com/amatarazzoconsulting/gen_data_component) | YAML → C++ service components (cppux ABI) | `gen_data_component.py` |
+| [genetic_cipher](https://github.com/amatarazzoconsulting/genetic_cipher) | Cipher components, sealed libraries, vendor socket | `gcgen.py` |
+| [lowl](https://github.com/amatarazzoconsulting/lowl) | LOWL systems language → x86-64 assembly | `lowlc.py` |
+| upstream `gen-desktop` | CXScript bytecode compilation | `gen-desktop bytecode` |
 
-```
-schema:
-  name: gen_kernel
-  version: "0.1"
-```
+Every delegate is resolved through `build.tools` or `PATH`. A missing tool produces **exit 10**
+with the exact configuration key that overrides it — never a silent skip.
 
-Identifies the configuration format.
+---
 
-| Option    | Purpose                                                       |
-| --------- | ------------------------------------------------------------- |
-| `name`    | Identifies the configuration family.                          |
-| `version` | Identifies the schema version used to interpret the document. |
+## Requirements
 
-Schema versioning allows gen_kernel to evolve without silently changing the meaning of older configurations.
+**Required**
 
-A future parser can provide migration tools when a schema changes.
+| Component | Minimum | Notes |
+|---|---|---|
+| Python | 3.9 | Single-file orchestrator |
+| PyYAML | 6.0 | Definition parsing |
+| Linux build host | — | Kernel build environment |
+| `make`, `gcc`/`clang` | GCC 12 / Clang 16 | Kernel compilation |
+| `gpg2`, `xz`, `tar` | — | Verified acquisition |
 
-### 6.2 `system`
+**Optional / stage-scoped**
 
-```
-system:
-  name: "Example Operating System"
-  id: "example-os"
-  release: "1.0.0"
-  description: "Declarative Linux-based system"
-  vendor: "Example Organization"
-  labels:
-    - desktop
-    - workstation
-```
+| Component | Enables |
+|---|---|
+| `kconfiglib` | Dependency-aware Kconfig validation (falls back to text matching) |
+| `cpio` | Custom initramfs assembly |
+| `clang` | eBPF / sched_ext program compilation |
+| `nasm` | LOWL object assembly |
+| `jlink` (JDK 21+) | Minimised JVM runtime |
+| `qemu-img` | qcow2 / vmdk / vdi / vhdx conversion |
+| `grub-mkrescue`, `xorriso` | Bootable ISO (via the styler) |
+| `bsdiff` | Delta delivery |
+| Sibling factories | Components, ciphers, desktop, scripts |
 
-Defines the identity of the operating-system build.
+Run `doctor` to see exactly what is present.
 
-| Option        | Purpose                                       |
-| ------------- | --------------------------------------------- |
-| `name`        | Human-readable system name.                   |
-| `id`          | Stable machine-readable system identifier.    |
-| `release`     | Release or build version.                     |
-| `description` | Description of the system.                    |
-| `vendor`      | Organization or project producing the system. |
-| `labels`      | Descriptive system labels.                    |
+---
 
-The `id` should remain stable across releases. The `release` changes when a new version is produced.
+## Install
 
-Labels describe the system and can be used by the profile-selection process.
+```bash
+git clone https://github.com/amatarazzoconsulting/gen_kernel.git
+cd gen_kernel
+pip install pyyaml
+pip install kconfiglib          # optional but recommended
+python3 gen_kernel.py doctor
+````
 
-### 6.3 `profiles`
+No build step, no package installation. State lives only in the work directory (`./build` by
+default) and the content-addressed cache (`~/.cache/gen_kernel/cas`).
 
-Profiles are reusable configuration groups.
+---
 
-```
-profiles:
-  base:
-    description: "Common system foundation"
-    kernel: standard
+## Quick start
 
-  desktop:
-    extends:
-      - base
-    services:
-      - system_manager
-      - network_manager
-```
+```bash
+# 1. Describe this machine
+python3 gen_kernel.py fingerprint -o fingerprints/host.yaml --lsmod fingerprints/host.lsmod
 
-| Option        | Purpose                                                 |
-| ------------- | ------------------------------------------------------- |
-| `description` | Explains the profile's intended role.                   |
-| `extends`     | References profiles whose settings should be inherited. |
-| `kernel`      | Selects a kernel profile or kernel configuration class. |
-| `services`    | Lists services contributed by the profile.              |
-| `runtimes`    | Lists runtime environments selected by the profile.     |
-| `cpu`         | Provides profile-specific CPU settings.                 |
-| `boot_entry`  | Identifies a preferred boot entry.                      |
+# 2. Start from a complete annotated definition
+python3 gen_kernel.py schema > system.yaml
 
-Profiles make it possible to define a common foundation once and reuse it.
+# 3. Validate (no downloads, no compilation)
+python3 gen_kernel.py lint system.yaml --strict
 
-For example, a workstation can extend a desktop profile rather than repeating its entire service and runtime list.
+# 4. Acquire and verify a kernel
+python3 gen_kernel.py fetch system.yaml --download
 
-Profile inheritance should be deterministic. Cyclic inheritance must be rejected.
+# 5. Configure and pass the validation gate
+python3 gen_kernel.py configure system.yaml
 
-### 6.4 `labels`
+# 6. Build, sign, stage runtimes/components, emit the handoff directory
+python3 gen_kernel.py build system.yaml --vault unlocked-vault.json
 
-```
-labels:
-  available:
-    - desktop
-    - workstation
-    - server
-    - embedded
+# 7. Independently verify the handoff
+python3 gen_kernel.py manifest build/kernel-out
 
-  selected:
-    - desktop
-    - workstation
+# 8. Full chain through bootable media
+python3 gen_kernel.py chain system.yaml --vault unlocked-vault.json --download
 ```
 
-Labels select system roles.
+Add `--dry-run` to any command to print every external invocation without executing it.
 
-| Option      | Purpose                                 |
-| ----------- | --------------------------------------- |
-| `available` | Labels recognized by the configuration. |
-| `selected`  | Labels active for this build.           |
+---
 
-A label can activate a profile, contribute build requirements, or select a hardware policy.
+## Samples
 
-Labels should not be treated as arbitrary shell commands.
+### 1. Hardware fingerprint
 
-The resolver should report which profile and settings each selected label activates.
+Produced by `gen_kernel.py fingerprint` on the target machine:
 
-### 6.5 `target`
-
-```
-target:
-  os: linux
-  architecture: x86_64
-  vendor: pc
-  abi: gnu
-  endian: little
-  cross_compile: false
-```
-
-Defines the intended target platform.
-
-| Option          | Purpose                                                                       |
-| --------------- | ----------------------------------------------------------------------------- |
-| `os`            | Target operating-system family.                                               |
-| `architecture`  | Target CPU architecture.                                                      |
-| `vendor`        | Target platform vendor or platform class.                                     |
-| `abi`           | Target application binary interface.                                          |
-| `endian`        | Target byte order.                                                            |
-| `cross_compile` | Indicates whether the build targets a platform different from the build host. |
-
-Target information is fundamental to compiler selection, kernel configuration, runtime selection, and boot artifact generation.
-
-The target architecture must be distinguished from the host architecture.
-
-### 6.6 `hardware`
-
-Hardware configuration describes the machine being targeted.
-
-```
-hardware:
-  detect: true
-  fingerprint: true
-```
-
-| Option        | Purpose                                            |
-| ------------- | -------------------------------------------------- |
-| `detect`      | Enables hardware capability detection.             |
-| `fingerprint` | Enables creation of a target hardware fingerprint. |
-
-#### CPU
-
-```
+```yaml
+apiVersion: genkernel/v1.3
+kind: hardware_fingerprint
+metadata: { name: workstation-01, generated_by: "gen_kernel 1.4.0" }
+host_is_build_machine: true
+arch: x86_64
 cpu:
-  vendor: auto
-  model: auto
-  cores: auto
-  threads: auto
-  features: auto
-  march: native
-  mtune: native
-  portable_baseline: generic
+  vendor: GenuineIntel
+  model: "12th Gen Intel(R) Core(TM) i7-12700K"
+  threads: 20
+  features: [fpu, vme, de, pse, tsc, msr, pae, mce, cx8, apic, sse4_2, avx, avx2, ...]
+  isa_level: x86-64-v3
+  march: x86-64-v3
+memory: { total_kb: 32878592 }
+gpu:    [ { pci: "00:02.0 VGA compatible controller: Intel Corporation AlderLake-S GT1" } ]
+accel:  [ { pci: "00:08.0 System peripheral: Intel Corporation GNA Scoring Accelerator" } ]
+storage: [ { name: nvme0n1, size: "931.5G", rotational: false, model: "Samsung SSD 980 PRO 1TB" } ]
+modules: [ nvme, i915, snd_hda_intel, e1000e, ... ]
 ```
 
-| Option              | Purpose                                         |
-| ------------------- | ----------------------------------------------- |
-| `vendor`            | CPU manufacturer or automatic detection.        |
-| `model`             | CPU model or automatic detection.               |
-| `cores`             | Physical core count.                            |
-| `threads`           | Logical processing-thread count.                |
-| `features`          | CPU instruction-set and capability information. |
-| `march`             | Compiler instruction-set target.                |
-| `mtune`             | Compiler optimization tuning target.            |
-| `portable_baseline` | Conservative CPU target for portable builds.    |
+### 2. A minimal system definition
 
-`march` and `mtune` have different meanings.
+```yaml
+apiVersion: genkernel/v1.3
+kind: operating_system
 
-`march` determines which instructions the compiler may emit.
+metadata:
+  name: lowl-minimal
+  labels: { arch: x86_64, role: desktop, security: standard }
 
-`mtune` influences optimization decisions for a particular CPU while retaining the selected instruction-set compatibility.
+target:
+  arch: x86_64
+  fingerprint: fingerprints/host.yaml
+  cpu: { march: auto }            # resolved from the fingerprint, never the build host
 
-A portable boot entry should use a compatible baseline rather than blindly inheriting the native target.
-
-#### Memory
-
-```
-memory:
-  minimum_mb: 2048
-  recommended_mb: 8192
-```
-
-| Option           | Purpose                         |
-| ---------------- | ------------------------------- |
-| `minimum_mb`     | Minimum intended system memory. |
-| `recommended_mb` | Recommended memory capacity.    |
-
-These values can inform profile selection and resource validation.
-
-#### Graphics
-
-```
-graphics:
-  detect: true
-  drivers:
-    - auto
-```
-
-| Option    | Purpose                                                   |
-| --------- | --------------------------------------------------------- |
-| `detect`  | Detects available graphics hardware.                      |
-| `drivers` | Selects graphics driver packages or automatic resolution. |
-
-#### Storage
-
-```
-storage:
-  detect: true
-  filesystems:
-    - ext4
-    - vfat
-```
-
-| Option        | Purpose                              |
-| ------------- | ------------------------------------ |
-| `detect`      | Enables storage-interface detection. |
-| `filesystems` | Selects filesystem support.          |
-
-Filesystem selection must be reflected in kernel configuration and any required userspace tools.
-
-#### Networking
-
-```
-networking:
-  detect: true
-  drivers:
-    - auto
-```
-
-| Option    | Purpose                                                  |
-| --------- | -------------------------------------------------------- |
-| `detect`  | Enables network hardware detection.                      |
-| `drivers` | Selects network driver packages or automatic resolution. |
-
-### 6.7 `kernel`
-
-The kernel section defines the Linux kernel build.
-
-```
 kernel:
-  family: linux
-  version: stable
-  architecture: x86_64
-```
+  channel: longterm               # resolved live from kernel.org/releases.json
+  reject_eol: true
+  config:
+    base: x86_64_defconfig
+    fragments: [kconfig/core-lowl.config]
+    validate:
+      require: [CONFIG_DRM, CONFIG_BPF_SYSCALL, CONFIG_SECURITY_LANDLOCK]
+      forbid:  [CONFIG_DEVKMEM, CONFIG_PROC_KCORE]
+  security:
+    module_signing:
+      enforce: true
+      key_type: ecdsa_p384
+      key_ref:  vault://keys/kernel-module
+      cert_ref: vault://certs/kernel-module
+  handoff:
+    dir: build/kernel-out
+    manifest: kernel_manifest.json
 
-| Option         | Purpose                                      |
-| -------------- | -------------------------------------------- |
-| `family`       | Kernel family.                               |
-| `version`      | Requested kernel version or release channel. |
-| `architecture` | Architecture used for the kernel build.      |
-
-#### Kernel source
-
-```
-source:
-  url: "https://kernel.org/"
-  revision: "configured-revision"
-  archive_digest: ""
-  signature_required: true
-```
-
-| Option               | Purpose                                         |
-| -------------------- | ----------------------------------------------- |
-| `url`                | Source acquisition location.                    |
-| `revision`           | Pinned source revision or version.              |
-| `archive_digest`     | Expected digest of the acquired source archive. |
-| `signature_required` | Requires signature verification before use.     |
-
-Production configurations should pin immutable source identities rather than rely on a moving branch name.
-
-#### Kernel configuration
-
-```
-config:
-  backend: kconfiglib
-  base: "config/base.config"
-  fragments:
-    - "config/desktop.config"
-
-  symbols:
-    CONFIG_64BIT: y
-    CONFIG_SMP: y
-
-  required:
-    - CONFIG_64BIT
-
-  forbidden: []
-```
-
-| Option      | Purpose                                      |
-| ----------- | -------------------------------------------- |
-| `backend`   | Configuration engine.                        |
-| `base`      | Base kernel configuration.                   |
-| `fragments` | Additional configuration fragments.          |
-| `symbols`   | Explicit kernel configuration symbol values. |
-| `required`  | Symbols that must be enabled or present.     |
-| `forbidden` | Symbols that must not be enabled.            |
-
-The `backend` selects kconfiglib for parsing, resolving, and validating Linux kernel configuration.
-
-`base` supplies the starting configuration.
-
-`fragments` add profile-specific settings.
-
-`symbols` applies explicit values.
-
-`required` and `forbidden` provide policy checks.
-
-A successful configuration should be saved as a generated `.config` and recorded in the build manifest.
-
-#### Kernel modules
-
-```
-modules:
-  build: true
-  external: []
-  signing_required: true
-```
-
-| Option             | Purpose                                         |
-| ------------------ | ----------------------------------------------- |
-| `build`            | Enables module compilation.                     |
-| `external`         | Lists external module sources or components.    |
-| `signing_required` | Requires module signing policy to be satisfied. |
-
-External modules must match the selected kernel ABI and configuration.
-
-Module signing must use the kernel's supported signing mechanism.
-
-### 6.8 `toolchain`
-
-```
-toolchain:
-  compiler: gcc
-  linker: ld
-  make: make
-
-  minimum_versions:
-    gcc: "13"
-    binutils: "2.40"
-
-  cpu:
-    march: native
-    mtune: native
-
-  flags:
-    c: []
-    cxx: []
-    linker: []
-```
-
-| Option             | Purpose                              |
-| ------------------ | ------------------------------------ |
-| `compiler`         | C compiler selection.                |
-| `linker`           | Linker selection.                    |
-| `make`             | Build-system executable.             |
-| `minimum_versions` | Minimum accepted toolchain versions. |
-| `cpu.march`        | Instruction-set target.              |
-| `cpu.mtune`        | CPU tuning target.                   |
-| `flags.c`          | Additional C compiler flags.         |
-| `flags.cxx`        | Additional C++ compiler flags.       |
-| `flags.linker`     | Additional linker flags.             |
-
-The resolved toolchain identity must be recorded.
-
-A reproducible build cannot depend on an unrecorded compiler found somewhere on the host system.
-
-### 6.9 `sources`
-
-```
-sources:
-  verification:
-    digest_required: true
-    pgp_required: true
-    trusted_keys: "keys/trusted-source-keys"
-```
-
-| Option            | Purpose                                                                    |
-| ----------------- | -------------------------------------------------------------------------- |
-| `digest_required` | Requires source digest verification.                                       |
-| `pgp_required`    | Requires PGP signature verification where configured by the source policy. |
-| `trusted_keys`    | Identifies the trusted source-signing key collection.                      |
-| `repositories`    | Lists source repositories and pinned revisions.                            |
-
-Each repository entry can define:
-
-- `name`: source identity.
-- `url`: acquisition location.
-- `revision`: pinned revision.
-- `signature_required`: signature policy for that source.
-
-Source verification should occur before compilation and before a source enters the trusted cache.
-
-### 6.10 `cache`
-
-```
-cache:
-  enabled: true
-  backend: content-addressed
-  directory: ".gen_kernel/cache"
-  verify_hits: true
-```
-
-| Option        | Purpose                                          |
-| ------------- | ------------------------------------------------ |
-| `enabled`     | Enables build caching.                           |
-| `backend`     | Selects the cache implementation.                |
-| `directory`   | Cache storage location.                          |
-| `include`     | Lists inputs included in cache identity.         |
-| `verify_hits` | Verifies cached artifact integrity before reuse. |
-
-The `include` list identifies the inputs that contribute to a cache key.
-
-A cache key should include all material inputs that can affect the output.
-
-The cache must not allow an artifact built for one architecture or kernel configuration to be reused for an incompatible build.
-
-### 6.11 `reproducibility`
-
-```
-reproducibility:
-  enabled: true
-  deterministic_archives: true
-  fixed_timestamps: true
-  normalized_permissions: true
-  normalized_ownership: true
-  locale: "C"
-  timezone: "UTC"
-  record_toolchain: true
-  record_sources: true
-  compare_artifacts: true
-```
-
-| Option                   | Purpose                                |
-| ------------------------ | -------------------------------------- |
-| `enabled`                | Enables reproducibility controls.      |
-| `deterministic_archives` | Normalizes archive generation.         |
-| `fixed_timestamps`       | Controls timestamps where supported.   |
-| `normalized_permissions` | Normalizes file permissions.           |
-| `normalized_ownership`   | Normalizes archive ownership metadata. |
-| `locale`                 | Sets a controlled locale.              |
-| `timezone`               | Sets a controlled timezone.            |
-| `record_toolchain`       | Records compiler and tool versions.    |
-| `record_sources`         | Records source identities.             |
-| `compare_artifacts`      | Enables output comparison.             |
-
-These settings reduce environmental variation between builds.
-
-They do not guarantee byte-for-byte reproducibility if a build tool embeds uncontrolled timestamps, random identifiers, or machine-specific data. Such sources must also be identified and controlled.
-
-### 6.12 `services`
-
-```
-services:
-  enabled: true
-  components:
-    - name: gen_container
-      enabled: true
-      required: false
-```
-
-| Option                  | Purpose                                               |
-| ----------------------- | ----------------------------------------------------- |
-| `enabled`               | Enables service packaging.                            |
-| `components`            | Lists components included in the system.              |
-| `components[].name`     | Component identifier.                                 |
-| `components[].enabled`  | Enables or disables the component.                    |
-| `components[].required` | Makes the component mandatory for a successful build. |
-| `system.manager`        | Selects the system service manager.                   |
-| `system.networking`     | Selects networking integration policy.                |
-| `system.logging`        | Selects logging integration policy.                   |
-
-The service resolver should verify component dependencies and runtime requirements.
-
-The service list can include gen_container, gen_data_component, gen_webserver, and other compatible components.
-
-A component should provide metadata describing its version, ABI, architecture, dependencies, and packaging requirements.
-
-### 6.13 `runtimes`
-
-```
-runtimes:
-  enabled:
-    - native
-    - air
-
-  air:
-    enabled: true
-    portable: true
-    package: true
-
-  lowl:
-    enabled: true
-    targets:
-      - native
-      - air
-```
-
-| Option           | Purpose                                                |
-| ---------------- | ------------------------------------------------------ |
-| `enabled`        | Selects runtime families for the build.                |
-| `air.enabled`    | Enables AIR packaging.                                 |
-| `air.portable`   | Requests portable AIR output.                          |
-| `air.package`    | Includes AIR artifacts in the package set.             |
-| `lowl.enabled`   | Enables LOWL integration.                              |
-| `lowl.targets`   | Selects LOWL output targets.                           |
-| `python.enabled` | Enables Python runtime packaging.                      |
-| `jvm.enabled`    | Enables JVM runtime packaging.                         |
-| `msil.enabled`   | Enables MSIL runtime packaging.                        |
-| `llvm.enabled`   | Enables LLVM-related runtime or toolchain integration. |
-
-The runtime resolver must verify that each requested runtime is supported by the target architecture and available toolchain.
-
-AIR is intended to provide a portable execution representation. Native artifacts can be included alongside it.
-
-The runtime package should record which execution targets are supported.
-
-### 6.14 `jit`
-
-```
-jit:
-  enabled: true
-  mode: hybrid
-  native: true
-  air: true
-  fallback: true
-  cache: true
-```
-
-| Option     | Purpose                                  |
-| ---------- | ---------------------------------------- |
-| `enabled`  | Enables JIT functionality.               |
-| `mode`     | Selects the JIT execution policy.        |
-| `native`   | Allows native-code execution.            |
-| `air`      | Allows AIR-based JIT execution.          |
-| `fallback` | Allows a compatible fallback path.       |
-| `cache`    | Enables caching of generated JIT output. |
-
-The `hybrid` model allows a runtime to use native code where compatible and AIR-based execution where a portable representation is required.
-
-JIT caching must be associated with the identity of the input module, runtime, compiler, target, and relevant execution settings.
-
-### 6.15 `ebpf`
-
-```
-ebpf:
-  enabled: true
-  bpf: true
-  bpf_syscall: true
-
-  sched_ext:
-    enabled: false
-    required: false
-```
-
-| Option               | Purpose                                 |
-| -------------------- | --------------------------------------- |
-| `enabled`            | Enables the eBPF integration group.     |
-| `bpf`                | Requests core BPF support.              |
-| `bpf_syscall`        | Requests the BPF system-call interface. |
-| `sched_ext.enabled`  | Enables sched_ext support.              |
-| `sched_ext.required` | Makes sched_ext support mandatory.      |
-
-eBPF and sched_ext require compatible kernel configuration and runtime support.
-
-An optional feature should not cause an otherwise valid build to fail when it is unavailable. A required feature should.
-
-### 6.16 `boot`
-
-```
-boot:
-  bootloader: auto
-  default_entry: native
-  timeout: 5
-```
-
-| Option          | Purpose                                           |
-| --------------- | ------------------------------------------------- |
-| `bootloader`    | Selects or automatically resolves the bootloader. |
-| `default_entry` | Selects the default boot entry.                   |
-| `timeout`       | Boot-menu selection timeout.                      |
-| `entries`       | Defines available boot entries.                   |
-
-Each entry can define:
-
-| Option         | Purpose                                  |
-| -------------- | ---------------------------------------- |
-| `name`         | Entry identifier.                        |
-| `description`  | Human-readable description.              |
-| `architecture` | Required architecture.                   |
-| `cpu_profile`  | CPU profile used by the entry.           |
-| `kernel`       | Kernel artifact or kernel build profile. |
-| `initramfs`    | Initramfs artifact or generation policy. |
-| `portable`     | Marks the entry as a portable baseline.  |
-
-Native and portable boot entries allow a system to provide optimized and conservative execution paths.
-
-The boot generator should validate that every entry references artifacts that were actually produced.
-
-### 6.17 `footprint`
-
-```
-footprint:
-  enabled: true
-  limits:
-    kernel_mb: 64
-    initramfs_mb: 256
-    runtime_mb: 1024
-    image_mb: 4096
-  on_exceed: fail
-```
-
-| Option                | Purpose                                      |
-| --------------------- | -------------------------------------------- |
-| `enabled`             | Enables size enforcement.                    |
-| `limits.kernel_mb`    | Maximum kernel artifact size.                |
-| `limits.initramfs_mb` | Maximum initramfs size.                      |
-| `limits.runtime_mb`   | Maximum runtime package size.                |
-| `limits.image_mb`     | Maximum final image size.                    |
-| `on_exceed`           | Selects the policy when a limit is exceeded. |
-
-The footprint report should identify the size of every major artifact.
-
-The build should not silently discard required components to satisfy a size budget.
-
-### 6.18 `artifacts`
-
-```
-artifacts:
-  output_directory: "dist"
-  formats:
-    - kernel
-    - initramfs
-    - manifest
-    - checksums
-```
-
-| Option                              | Purpose                                   |
-| ----------------------------------- | ----------------------------------------- |
-| `output_directory`                  | Destination for generated artifacts.      |
-| `formats`                           | Artifact types to produce.                |
-| `metadata.include_configuration`    | Includes resolved configuration metadata. |
-| `metadata.include_sources`          | Includes source provenance.               |
-| `metadata.include_toolchain`        | Includes toolchain identity.              |
-| `metadata.include_hardware_profile` | Includes the resolved hardware profile.   |
-
-The artifact manifest should provide a machine-readable record of the build.
-
-It should contain the actual resolved values, not merely the original YAML input.
-
-### 6.19 `signing`
-
-```
-signing:
-  enabled: true
-  mode: detached
-  algorithm: configured
-  key_reference: "GEN_KERNEL_SIGNING_KEY"
-  verify_after_signing: true
-  sign_manifest: true
-  sign_artifacts: true
-```
-
-| Option                 | Purpose                                      |
-| ---------------------- | -------------------------------------------- |
-| `enabled`              | Enables artifact signing.                    |
-| `mode`                 | Selects the signing format or delivery mode. |
-| `algorithm`            | Selects the supported signing algorithm.     |
-| `key_reference`        | References a protected signing-key source.   |
-| `verify_after_signing` | Verifies generated signatures.               |
-| `sign_manifest`        | Signs the artifact manifest.                 |
-| `sign_artifacts`       | Signs the selected artifacts.                |
-
-The key reference is an identifier, not the private key itself.
-
-Private keys should be provided through an appropriately protected signing environment.
-
-A successful build should report whether signing and post-signature verification succeeded.
-
-### 6.20 `desktop`
-
-```
 desktop:
-  enabled: true
-  generator: gen_desktop
-  handoff: true
+  definition: profiles/classic-workstation.yaml
+  script_mode: hybrid
+  style: { theme: dark }
+
+image:
+  formats: [iso, qcow2]
+  footprint: { max_mb: 250 }
 ```
 
-| Option                   | Purpose                                           |
-| ------------------------ | ------------------------------------------------- |
-| `enabled`                | Enables desktop integration.                      |
-| `generator`              | Identifies the image-assembly system.             |
-| `handoff`                | Enables artifact handoff.                         |
-| `include`                | Selects artifacts to pass to the image assembler. |
-| `image.assembly`         | Defines whether image assembly is external.       |
-| `image.output_directory` | Identifies the receiving output directory.        |
+### 3. Label-selected profiles
 
-gen_kernel prepares and validates the operating-system artifacts.
+Profiles attach only when every label matches, and apply in ascending specificity so narrower
+profiles win.
 
-gen_desktop assembles the final desktop or device image.
-
-This boundary keeps the kernel builder independent from the desktop presentation system.
-
-### 6.21 `build`
-
-```
-build:
-  jobs: auto
-  clean: false
-  stop_on_error: true
-  report: true
-```
-
-| Option          | Purpose                                               |
-| --------------- | ----------------------------------------------------- |
-| `jobs`          | Number of parallel build jobs or automatic selection. |
-| `clean`         | Requests cleanup of generated build state.            |
-| `stages`        | Selects the ordered build stages.                     |
-| `stop_on_error` | Stops execution when a stage fails.                   |
-| `report`        | Produces a build report.                              |
-
-The stage list describes the requested build pipeline.
-
-A stage should have a clear input contract, output contract, dependency list, and failure status.
-
----
-
-## 7. Build Pipeline
-
-A typical gen_kernel build follows this sequence.
-
-### Stage 1 — Validate
-
-- Parse YAML.
-- Validate the schema version.
-- Check required fields.
-- Resolve defaults.
-- Validate profile references.
-- Detect contradictory settings.
-
-### Stage 2 — Resolve profiles
-
-- Resolve selected labels.
-- Load inherited profiles.
-- Merge configuration.
-- Record configuration provenance.
-
-### Stage 3 — Identify hardware
-
-- Detect hardware where requested.
-- Resolve CPU features.
-- Construct the hardware fingerprint.
-- Separate build-host and target-machine information.
-
-### Stage 4 — Resolve toolchain
-
-- Select compiler and linker.
-- Verify minimum versions.
-- Resolve architecture and ABI.
-- Calculate CPU-specific compiler flags.
-- Verify portable target compatibility.
-
-### Stage 5 — Acquire sources
-
-- Resolve pinned source revisions.
-- Download or retrieve source archives.
-- Verify digests.
-- Verify signatures.
-- Record provenance.
-
-### Stage 6 — Configure the kernel
-
-- Load base kernel configuration.
-- Apply configuration fragments.
-- Apply explicit symbols.
-- Validate required and forbidden symbols.
-- Generate the final kernel `.config`.
-
-### Stage 7 — Build kernel and modules
-
-- Resolve build dependencies.
-- Calculate content-addressed cache keys.
-- Reuse verified cache artifacts where possible.
-- Compile kernel and modules.
-- Validate produced artifacts.
-
-### Stage 8 — Build runtimes
-
-- Build LOWL targets.
-- Produce AIR packages where requested.
-- Package native runtime components.
-- Prepare JIT and fallback runtime assets.
-
-### Stage 9 — Build services
-
-- Resolve selected components.
-- Verify ABI and dependency compatibility.
-- Build or acquire component artifacts.
-- Package services.
-
-### Stage 10 — Prepare boot entries
-
-- Assemble kernel and initramfs references.
-- Validate architecture compatibility.
-- Generate native and portable boot configurations.
-
-### Stage 11 — Enforce footprint
-
-- Measure kernel size.
-- Measure initramfs size.
-- Measure runtime size.
-- Calculate image estimates.
-- Enforce configured limits.
-
-### Stage 12 — Reproducibility validation
-
-- Record source and toolchain identities.
-- Normalize generated metadata.
-- Compare outputs when requested.
-- Record reproducibility results.
-
-### Stage 13 — Generate artifacts
-
-- Produce kernel artifacts.
-- Produce initramfs artifacts.
-- Produce checksums.
-- Generate manifests and build reports.
-
-### Stage 14 — Sign
-
-- Sign the manifest.
-- Sign selected artifacts.
-- Verify signatures.
-- Record signing status.
-
-### Stage 15 — Hand off to gen_desktop
-
-- Prepare the handoff directory.
-- Include selected kernel and runtime artifacts.
-- Include boot configuration.
-- Include signed metadata.
-- Invoke or prepare the gen_desktop integration.
-
----
-
-## 8. Artifact Layout
-
-A representative output directory could look like this:
-
-```
-dist/
-├── kernel/
-│   ├── native/
-│   │   └── vmlinuz
-│   └── portable/
-│       └── vmlinuz
-│
-├── initramfs/
-│   ├── native.img
-│   └── portable.img
-│
-├── runtimes/
-│   ├── native/
-│   └── air/
-│
-├── services/
-│   ├── gen_container/
-│   ├── gen_data_component/
-│   └── gen_webserver/
-│
-├── boot/
-│   └── entries/
-│
-├── manifests/
-│   ├── kernel_artifact.json
-│   └── build_manifest.json
-│
-├── checksums/
-│   └── SHA256SUMS
-│
-├── signatures/
-│   ├── build_manifest.sig
-│   └── artifacts.sig
-│
-└── reports/
-    ├── hardware.json
-    ├── toolchain.json
-    ├── footprint.json
-    └── reproducibility.json
+```yaml
+# profiles/gaming.yaml
+apiVersion: genkernel/v1
+kind: kernel_profile
+metadata: { name: gaming }
+selector:
+  matchLabels: { role: gaming }
+overlay:
+  kernel:
+    scheduling: { governor: sched_ext, scheduler: scx_lavd }
+    config:
+      symbols:
+        enable: [CONFIG_PREEMPT, CONFIG_HZ_1000, CONFIG_INTEL_HFI_THERMAL]
+    drivers:
+      gpu: { nvidia: nvidia_open }
+  runtimes:
+    ebpf: { programs: [sched_ext, net_qos] }
 ```
 
-The exact layout is controlled by the artifact packager and integration contracts.
+### 4. Connectivity as a record — references, never secrets
 
-The important requirement is that every artifact can be traced to its source inputs, target, configuration, and build identity.
+```yaml
+connections:
+  defaults: { encryption: tls13, charset: utf-8, transfer_codec: organic }
+  points:
+    - name: pg_main
+      kind: database
+      engine: postgresql
+      endpoint: db.internal:5432
+      database: app
+      auth:
+        user:     vault://db/pg_user
+        password: vault://db/pg_pass
+      tls: { verify: full, ca: vault://certs/internal_ca }
 
----
+    - name: cloud_s3
+      kind: object_store
+      provider: s3
+      endpoint: https://s3.us-east-1.amazonaws.com
+      bucket: lowl-images
+      auth:
+        type:       sigv4
+        access_key: vault://cloud/aws_access
+        secret:     vault://cloud/aws_secret
+      encryption: { transit: tls13, at_rest: "gcgen:vault_cipher" }
 
-## 9. Build Manifest
+accounts:
+  storage: vault
+  policy: { plaintext_secrets: forbid, pci: tokenized_only }
+  profiles:
+    - id: primary
+      payment:
+        - { label: card_main, token: vault://payment/tok_main, network: visa, last4: "4242" }
+```
 
-The manifest is the machine-readable description of the build.
+A literal secret anywhere under `auth:` or in a secret-bearing key is a **validation error**
+(`E601`), not a warning. Live credentials enter the vault at first boot via the generated
+provisioning script — they are never baked into an image.
 
-A representative manifest:
+### 5. Proprietary drivers over a sealed vendor channel
+
+```yaml
+acquisition:
+  trust:
+    pgp_wkd: [torvalds@kernel.org, gregkh@kernel.org]
+    kernel_signers:
+      - "647F28654894E3BD457199BE38DBBDC86092693E"   # Greg KH
+      - "ABAF11C65A2970B130ABE3C479BE3E4300411886"   # Linus
+    vendor_certs:
+      - { id: nvidia, pin: "sha256:…", cert: vault://certs/nvidia }
+  channels:
+    - { name: kernel_org, type: https, verify: [pgp, sha256sums_asc] }
+    - name: vendor_nvidia
+      type: gcgen_socket
+      component: ciphers/driver_link.yaml
+      endpoint: drivers.vendor.example:9443
+      auth:
+        password:            vault://creds/nvidia_pw
+        electronic_password: vault://creds/nvidia_epw
+      verify: [vendor_sig, sha256, seal]
+
+kernel:
+  drivers:
+    proprietary:
+      - name: nvidia_gsp_firmware
+        via: vendor_nvidia
+        package: "nvidia-gsp-570.xx"
+        license_accept: true
+        resign: local_key         # vendor sig proves provenance; local key satisfies MODULE_SIG_FORCE
+        install: firmware
+```
+
+### 6. A build session
+
+```console
+$ python3 gen_kernel.py lint system.yaml --strict
+lint: OK  march=x86-64-v3  kconfig=CONFIG_GENERIC_CPU3  isa=x86-64-v3
+
+$ python3 gen_kernel.py fetch system.yaml --download
+=== resolve ===
+=== fetch ===
+  GET https://www.kernel.org/releases.json
+  GET https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.68.tar.xz
+  GET https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.68.tar.sign
+  $ gpg2 --locate-keys torvalds@kernel.org gregkh@kernel.org
+  $ xz -cd linux-6.18.68.tar.xz | gpg2 --status-fd=1 --verify linux-6.18.68.tar.sign -
+  $ tar xf linux-6.18.68.tar.xz -C ~/.cache/gen_kernel/cas/src
+
+$ python3 gen_kernel.py build system.yaml --vault unlocked-vault.json
+=== configure ===
+  $ make -C … O=… ARCH=x86_64 x86_64_defconfig
+  $ sh …/merge_config.sh -m -O … out/.config kconfig/core-lowl.config …
+  $ …/scripts/config --file out/.config -e DRM_ACCEL -e CXL_BUS -e GENERIC_CPU3 …
+  $ make -C … O=… olddefconfig
+  $ make -C … O=… savedefconfig
+=== build ===
+  $ make -C … O=… -j20 bzImage modules
+=== sign ===
+  $ …/scripts/sign-file sha512 <key> <cert> …/i915.ko
+  …
+=== handoff ===
+
+kernel handoff: /home/user/build/kernel-out
+manifest:       /home/user/build/kernel-out/kernel_manifest.json
+
+$ python3 gen_kernel.py manifest build/kernel-out
+OK   vmlinuz-6.18.68-lowl
+OK   fallback/vmlinuz-generic
+OK   firmware/gsp.bin
+modules present: yes
+```
+
+### 7. The handoff contract
+
+The kernel pipeline's **only** output interface. Downstream consumers verify the manifest and
+never reach into a build tree.
 
 ```
+build/kernel-out/
+├── vmlinuz-6.18.68-lowl        # native, march-tuned
+├── fallback/vmlinuz-generic    # portable second boot entry
+├── modules/                    # INSTALL_MOD_PATH layout, locally signed
+├── firmware/                   # vendor blobs, hashed with provenance
+├── defconfig                   # savedefconfig — reproducible minimal config
+├── config.full                 # complete .config for audit
+├── System.map
+└── kernel_manifest.json
+```
+
+```json
 {
-  "format": "gen_kernel_artifact",
-  "version": "0.1",
-  "system": {
-    "id": "example-os",
-    "release": "1.0.0"
-  },
-  "target": {
-    "os": "linux",
-    "architecture": "x86_64",
-    "abi": "gnu"
-  },
+  "abi": 1,
   "kernel": {
-    "family": "linux",
-    "revision": "configured-revision",
-    "configuration_digest": "recorded-digest"
+    "version": "6.18.68-lowl",
+    "path": "vmlinuz-6.18.68-lowl",
+    "sha256": "…",
+    "cpu": { "march": "x86-64-v3", "mtune": "x86-64-v3", "isa_level": "x86-64-v3" },
+    "cmdline": "quiet loglevel=3"
   },
-  "profiles": [
-    "base",
-    "desktop",
-    "workstation"
+  "config":  { "defconfig_sha256": "…", "validated": ["CONFIG_MODULE_SIG_FORCE", "…"] },
+  "modules": { "dir": "modules/", "signed": 214, "signing_cert": "…" },
+  "firmware": [
+    { "path": "firmware/gsp.bin", "sha256": "…",
+      "provenance": { "channel": "vendor_nvidia", "vendor_sig": "verified-by-channel" } }
   ],
-  "runtimes": [
-    "native",
-    "air"
-  ],
-  "artifacts": [],
-  "sources": [],
-  "toolchain": {},
-  "hardware_profile": {},
-  "reproducibility": {},
-  "signing": {}
+  "fallback":   { "path": "fallback/vmlinuz-generic", "sha256": "…" },
+  "provenance": { "source_signer": "647F2865…693E", "lockfile": "gen_kernel.lock.json" }
 }
 ```
 
-This example illustrates the manifest's structure; real digest and signature values must be generated from the actual build.
+### 8. Virtual-machine output
 
-The manifest should be consumed by downstream tooling rather than requiring downstream systems to parse the original YAML again.
+```bash
+python3 gen_kernel.py chain system.yaml --vault unlocked-vault.json --download
+# → build/desktop/image/lowl-minimal-x86-64-v3.iso
+# → build/desktop/image/lowl-minimal.qcow2
 
----
-
-## 10. gen_desktop Integration
-
-The gen_desktop handoff is a deliberate architectural boundary.
-
-gen_kernel produces a verified operating-system artifact set.
-
-gen_desktop consumes that artifact set and builds the final presentation and device image.
-
-The handoff should contain:
-
-- Kernel images.
-- Initramfs images.
-- Runtime packages.
-- Selected system services.
-- Boot entries.
-- Artifact manifest.
-- Checksums.
-- Signatures.
-- Build metadata.
-
-gen_desktop can then add:
-
-- Desktop environments.
-- Native GUI components.
-- CPPUX device interfaces.
-- Kiosk applications.
-- Fonts and visual assets.
-- Device-specific layouts.
-- Application packages.
-- Final bootable image assembly.
-
-The desktop system should not need to rebuild the kernel simply to assemble a different interface.
-
-Likewise, gen_kernel should not need to understand every desktop widget or application layout.
-
----
-
-## 11. Security and Supply-Chain Model
-
-Security is a property of the entire build chain.
-
-gen_kernel's security model includes several distinct layers.
-
-### Source trust
-
-Sources are identified by pinned revisions and content digests. PGP signatures are verified when required by policy.
-
-### Build-input identity
-
-The cache key includes material build inputs. This prevents accidental cross-target or cross-configuration reuse.
-
-### Kernel security
-
-Kernel configuration, module signing, and boot integration follow Linux kernel mechanisms.
-
-### Component security
-
-genetic_cipher and gcgen can provide authenticated and sealed component artifacts.
-
-### Artifact integrity
-
-Generated artifacts receive checksums and can be signed.
-
-### Delivery verification
-
-The receiving system verifies the artifact manifest and signatures before accepting the package.
-
-### Key management
-
-Private signing keys are not embedded in YAML. Configuration refers to protected key sources.
-
-Encryption, authentication, signatures, and kernel module signing serve different purposes. They should remain distinct in the build architecture.
-
----
-
-## 12. Hardware Profiles and Portability
-
-The hardware profile determines which optimizations are safe for the target.
-
-A native profile can select more specific CPU instructions.
-
-A portable profile should select an instruction baseline appropriate for the supported deployment range.
-
-The same operating-system project can therefore produce multiple outputs:
-
-| Output          | Intended use                          |
-| --------------- | ------------------------------------- |
-| Native kernel   | CPU-specific optimization             |
-| Portable kernel | Wider CPU compatibility               |
-| Native runtime  | Direct target execution               |
-| AIR runtime     | Portable execution representation     |
-| Hybrid package  | Native and portable execution options |
-
-The hardware fingerprint should be recorded as build metadata.
-
-A cross-compiled artifact must use the declared target profile, not the host machine's detected CPU features.
-
----
-
-## 13. Configuration and Build Reuse
-
-Profiles, labels, and schema versioning make it possible to maintain several system configurations without duplicating entire YAML files.
-
-For example:
-
-```
-config/
-├── base.yaml
-├── desktop.yaml
-├── workstation.yaml
-├── server.yaml
-├── embedded.yaml
-└── portable.yaml
+qemu-system-x86_64 -m 4G -enable-kvm \
+  -drive file=build/desktop/image/lowl-minimal.qcow2,if=virtio
 ```
 
-The precise include or composition mechanism must be defined by the parser schema. The files above illustrate an organizational convention, not an additional YAML feature.
-
-The final build should always have one normalized configuration representation that records the resolved values and their origins.
+No privileges required. No block device is touched.
 
 ---
 
-## 14. Operational Requirements
+## Command reference
 
-A production implementation should provide the following operational guarantees.
+| Command | Purpose |
+|---|---|
+| `doctor` | Probe Python, libraries, and every external tool |
+| `schema` | Print a complete annotated system definition |
+| `fingerprint` | Detect local hardware; `-o OUT.yaml`, `--lsmod OUT.lsmod` |
+| `lint` | Resolve and validate — the CI gate |
+| `resolve` | Print the merged specification and CPU resolution as JSON |
+| `fetch` | S0–S1: verified kernel and vendor acquisition |
+| `configure` | S0–S2: Kconfig object model and validation gate |
+| `build` | S0–S7: kernel, signing, runtimes, components, handoff |
+| `chain` | S0–S10: full pipeline through bootable media |
+| `connections` | Emit `connections_store` and first-boot provisioning only |
+| `manifest DIR` | Independently verify a handoff directory |
+| `kconfig` | Interactive `menuconfig` passthrough, recaptured as `defconfig` |
+| `clean` | Remove the work directory; `--yes` required, `--cas` optional |
 
-### Configuration
-
-- Clear schema errors.
-- Deterministic profile resolution.
-- Explicit conflict reporting.
-- Versioned configuration support.
-- A resolved-configuration report.
-
-### Build execution
-
-- Dependency-aware stage ordering.
-- Parallel execution where safe.
-- Controlled failure handling.
-- Stage-level logs.
-- Cache integrity checks.
-
-### Supply chain
-
-- Pinned source revisions.
-- Digest verification.
-- Signature verification.
-- Toolchain provenance.
-- Artifact manifests.
-
-### Output
-
-- Native and portable boot artifacts where selected.
-- Runtime and service packages.
-- Footprint reports.
-- Reproducibility reports.
-- Checksums and signatures.
-- gen_desktop handoff metadata.
+**Common flags:** `--strict` · `--dry-run` · `--download` · `--offline` · `--no-cache` ·
+`--work DIR` · `--vault FILE` · `--report text|json`
+**`build` / `chain` additionally:** `--stage NAME` (stop after a named stage)
 
 ---
 
-## 15. Development Roadmap
+## Stage pipeline
 
-The architecture can be implemented incrementally.
+| Stage | Action | Cacheable | Status |
+|---|---|:---:|---|
+| `resolve` | Merge profiles, validate, resolve CPU | ✅ | Implemented |
+| `fetch` | Verify kernel PGP, acquire vendor packages, write lockfile | ✅ | Implemented |
+| `configure` | defconfig → fragments → symbols → gate → savedefconfig | ✅ | Implemented |
+| `build` | `bzImage` + modules, optional fallback kernel | ✅ | Delegates to `make` |
+| `sign` | `scripts/sign-file` per module | ❌ | Delegates to kernel tooling |
+| `runtimes` | `.cx` / `.ps` / `.py` / `.lowl`, eBPF, `jlink` JVM | ✅ | Partial (see boundaries) |
+| `components` | Service plugins, sealed ciphers, connectivity | ✅ | Delegates to factories |
+| `handoff` | `kernel-out/` + manifest + initramfs | ❌ | Implemented |
+| `desktop` | Styler emission | ✅ | Delegates to `gen_desktop.py` |
+| `image` | ISO and VM formats, footprint gate | ✅ | Delegates to styler |
+| `deliver` | Signing and delta record | ❌ | Partial |
 
-### Foundation
-
-- YAML parser.
-- Versioned schema.
-- Configuration validation.
-- Profile inheritance.
-- Label selection.
-- Resolved configuration output.
-
-### Hardware and toolchain
-
-- Hardware fingerprinting.
-- CPU feature detection.
-- `march` and `mtune` resolution.
-- Cross-compilation support.
-- Toolchain version validation.
-
-### Kernel build
-
-- Source acquisition.
-- PGP verification.
-- Digest verification.
-- kconfiglib integration.
-- Kernel and module compilation.
-
-### Build infrastructure
-
-- Content-addressed cache.
-- Build dependency graph.
-- Reproducibility controls.
-- Build reports.
-
-### Runtime integration
-
-- LOWL integration.
-- AIR packaging.
-- Native runtime packaging.
-- Hybrid JIT configuration.
-- eBPF and sched_ext support.
-
-### System integration
-
-- gen_container.
-- gen_data_component.
-- gen_webserver.
-- genetic_cipher and gcgen sealed components.
-
-### Delivery
-
-- Native and portable boot entries.
-- Footprint enforcement.
-- Artifact manifests.
-- Signing and verification.
-- gen_desktop handoff.
+Signing, handoff, and delivery are never cached — they are key-bound or authoritative. Every
+execution, hit or miss, appends to `build/ledger.jsonl` so a build is reconstructible after the
+fact.
 
 ---
 
-## 16. Design Principles
+## Security model
 
-gen_kernel follows several important architectural principles.
+**Acquisition trust tiers.** Kernel tarballs are verified by PGP against the *uncompressed* tar
+with the signer fingerprint checked against an allowlist. Vendor packages travel over a sealed
+`gcgen` socket with an outer TLS pin and an inner AEAD channel, and must carry a vendor
+signature. Binary channels require TLS plus a repository signature or pinned hash. Every failure
+is fatal; there is no fallback mirror that bypasses verification. Every success is recorded in
+`gen_kernel.lock.json`.
 
-**Declarative input:** The YAML describes the system rather than embedding a large collection of imperative shell commands.
+**Secrets.** Validation walks the merged specification. Secret-bearing keys and direct `auth`
+children must be `vault://`, `sealed:`, or `env:` references. Only the module signing key and
+certificate must resolve at build time, supplied through `--vault FILE` (an unlocked export).
+Failure to resolve stops the build — a throwaway key is never generated.
 
-**Separation of concerns:** Kernel orchestration, language compilation, cryptography, services, and image assembly remain separate systems.
+**Signing.** Vendor signatures establish provenance; a kernel with `MODULE_SIG_FORCE` still
+requires local re-signing, which the `sign` stage performs. Firmware is hashed and IMA-measured
+rather than re-signed.
 
-**Target awareness:** Host hardware and target hardware are never assumed to be identical.
+**Boot safety.** The resolved ISA level is written into the initramfs CPU guard, so an
+incompatible machine produces a clean diagnostic instead of an illegal-instruction crash. A
+portable fallback kernel is available as a second boot entry.
 
-**Traceability:** Every generated artifact should be associated with its configuration and source inputs.
+**Footprint.** `image.footprint.max_mb` is a hard gate, not an aspiration.
 
-**Reproducibility:** Builds should be repeatable and their results measurable.
-
-**Portability:** Native optimization should not eliminate the ability to build portable outputs.
-
-**Explicit security:** Source verification, artifact signing, module signing, encryption, and authentication have separate roles.
-
-**Composable systems:** Each cooperating project should expose a stable integration contract.
-
----
-
-## 17. Project Status
-
-The architecture and configuration model described here define the intended gen_kernel system.
-
-Individual capabilities should be tracked independently as they are implemented and tested.
-
-A feature should be considered production-ready only when it has:
-
-1. A documented configuration contract.
-2. A working implementation.
-3. Input validation.
-4. A successful build or integration test.
-5. A failure-path test.
-6. Documented output artifacts.
-7. Reproducibility and security checks appropriate to its role.
-
-This distinction is particularly important for source verification, hardware detection, cross-compilation, JIT packaging, signed delivery, and bootable image generation.
+**The USB boundary.** No code path opens a block device. Requesting `usb` as an output format is
+a validation error (`E801`). Removable media belongs to a separate, privileged writer.
 
 ---
 
-## 18. Project Vision
+## Exit codes and diagnostics
 
-gen_kernel is intended to make operating-system construction a coordinated, declarative engineering process.
+| Code | Meaning |
+|:---:|---|
+| `0` | Success |
+| `1` | Validation failure |
+| `2` | Usage error |
+| `4` | Compile or link failure |
+| `6` | Asset failure |
+| `7` | Acquisition failure |
+| `8` | Image or footprint failure |
+| `10` | **Missing dependency** (reserved, never reused) |
 
-The YAML configuration becomes the system definition.
+Diagnostic codes are stable and grouped: `E0xx` schema · `E1xx` acquisition/trust ·
+`E2xx` target/CPU · `E3xx` Kconfig · `E4xx` build/scripts · `E5xx` components ·
+`E6xx` secrets/connections · `E8xx` image/footprint · `E9xx` dependencies.
+`--report json` emits machine-readable diagnostics; `--strict` promotes warnings to errors.
 
-Hardware profiles determine the appropriate target.
+---
 
-The kernel configuration and toolchain are resolved from that target.
+## Honest boundaries
 
-Verified sources and content-addressed caching provide a controlled build foundation.
+These are stated plainly because a prototype earns trust by being accurate about itself.
 
-LOWL and AIR provide native and portable execution paths.
+| Area | Reality |
+|---|---|
+| **AIR containers** | `lowlc.py` emits x86-64 **assembly**. The orchestrator assembles ELF objects and records that AIR packaging is a separate, unbuilt tool. |
+| **Python runtime** | Recorded as *declared* until a binary root or acquisition channel supplies an interpreter. Nothing is fabricated. |
+| **Minimal init** | A shell script that mounts essentials and execs the supervisor — not a static 50 KB binary. |
+| **JIT placement** | The System JIT is a privileged **user-space** supervisor, not ring 0. In-kernel tailoring is eBPF / sched_ext, which is the sanctioned path. |
+| **Delta delivery** | Recorded as available when `bsdiff` is present; the diff itself is not yet computed. |
+| **Performance figures** | Boot-time and memory numbers in the LOWL design documents are **targets**, not measurements produced by this tool. |
+| **Cross-architecture** | x86-64 is the tuned path. aarch64 resolves to generic tuning; RISC-V is untested. |
 
-System components provide data, storage, networking, and application services.
+---
 
-genetic_cipher and gcgen provide cryptographic component capabilities.
+## Testing status
 
-gen_desktop turns the resulting operating-system artifacts into desktop, kiosk, appliance, and device images.
+| Component | Status |
+|---|---|
+| Schema validation, label merging, CPU resolution | Exercised on sample definitions |
+| PGP verification path | Exercised against kernel.org releases |
+| Kconfig fragment merge and gate | Exercised on `x86_64_defconfig` |
+| Full kernel compile | **Not** validated across a hardware or version matrix |
+| Module signing / Secure Boot | **Not** validated end-to-end |
+| Boot of produced media | **Not** validated on physical hardware |
+| Vendor gcgen socket channel | **Not** validated against a live vendor endpoint |
+| VM image boot | **Not** validated across hypervisors |
+| Failure injection / recovery | **Not** tested |
 
-Together, these systems establish a modular platform for generating complete operating environments—from kernel and runtime through services and native interfaces—using a consistent, inspectable build description.
+Assume everything is untested until you have tested it yourself.
 
-**The central idea is simple: describe the machine and the software environment it needs, then let gen_kernel resolve, build, verify, and deliver the operating-system foundation.**
+---
 
-This README gives you the full architectural narrative and a detailed YAML reference in one document. The next implementation-critical step is to make the parser's actual schema match the documented configuration contract, so the README and executable configuration cannot drift apart.&#x20;
+## Repository layout
+
+```
+gen_kernel/
+├── gen_kernel.py            # the orchestrator (single file)
+├── README.md
+├── LICENSE                  # MIT
+├── docs/
+│   └── MANUAL.md            # production reference manual
+├── profiles/                # label-selected kernel overlays
+├── kconfig/                 # configuration fragments
+├── fingerprints/            # hardware records + lsmod captures
+├── components/              # gen_data_component definitions
+├── ciphers/                 # gcgen component definitions
+├── bpf/                     # sched_ext / oom / net programs
+├── scripts/                 # .lowl / .cx / .ps / .py sources
+└── examples/                # complete system definitions
+```
+
+---
+
+## Roadmap
+
+**M1 — Foundation.** Schema, resolver, verified fetch, Kconfig object model, `doctor`,
+dependency contract. *Deliverable: a bootable `vmlinuz` from one YAML.*
+
+**M2 — Media.** Module signing, custom initramfs, handoff contract, styler image integration.
+*Deliverable: the first bootable ISO.*
+
+**M3 — Services.** JNI bridge, eBPF/sched_ext programs, vault and settings components, sealed
+manifest. *Deliverable: a system that boots into a working supervisor.*
+
+**M4 — Publishing.** `gen_webserver`, script registry, per-connection sandboxes, `gen_media`
+writer, delta updates. *Deliverable: a repeatable build-and-publish service.*
+
+---
+
+## Further development possibilities
+
+The architecture is deliberately extensible. These are the directions it invites.
+
+### Near term
+
+- **sched_ext scheduler library.** Compile a catalogue of BPF schedulers from YAML policy —
+  latency-aware for gaming, layered for server fleets, throughput-oriented for batch — and
+  hot-swap them at runtime without reboot. This is the real "kernel JIT tailoring" path.
+- **DAMON-driven memory policy.** Declare reclaim, hugepage, and zswap behaviour per profile and
+  let the kernel apply it live.
+- **AIR container packaging.** A genuine object-based executable format with unmangled names,
+  per-object versioning, lazy compilation, and per-object signatures — replacing the ELF stopgap.
+- **`gen_media` writer.** The privileged USB process this pipeline deliberately excludes, with
+  device confirmation, write verification, and integrity re-check.
+- **Reproducible-build verification.** Rebuild from the lockfile and `defconfig` on a second host
+  and diff the artefacts bit-for-bit.
+
+### Medium term
+
+- **Build farm.** One fingerprint per machine, a shared content-addressed cache, parallel stage
+  execution — the software-printing service at scale.
+- **Binary-delta updates.** Compute and sign block-level diffs between channel heads so updates
+  transfer tens of megabytes rather than whole images.
+- **DQAL grammar registration.** Compile the Database Query and Analysis Language grammar at
+  build time and register it with the hybrid JIT, so data services ship with their own query
+  language.
+- **Polyglot object bus.** Extend the C-ABI seam to JVM (JNI), .NET (P/Invoke), and LLVM (MCJIT)
+  with one versioned, unmangled naming scheme.
+- **SBOM and attestation.** Emit a software bill of materials and a signed build attestation
+  alongside every manifest.
+
+### Longer term / research
+
+- **Managed unikernel lanes.** OSv for JVM-as-kernel, Cosmos/IL2CPU for MSIL-as-kernel, and
+  `lowlc -f kernel` for bare-metal LOWL — appliance images where the managed runtime *is* the
+  kernel.
+- **Measured boot.** TPM 2.0 PCR extension, vault keys sealed to platform state, and remote
+  attestation of the running image.
+- **Hardware-in-the-loop CI.** A rack of representative machines that boots every produced image
+  and reports before anything is published.
+- **AI-assisted profile synthesis.** Learn which component selections and compiler flags produce
+  the best results per hardware class, and propose profiles automatically — with a human
+  approval gate before anything ships.
+
+---
+
+## Corporate publishing / production readiness
+
+This prototype is a **starting point**, not a releasable product. Before any organisation ships
+images produced by this pipeline, the following must exist. None of it is implemented here.
+
+**Release engineering**
+- Versioned, signed release artefacts with a documented support and EOL policy
+- Kernel channel policy: which LTS branches are supported, for how long, and CVE triage SLAs
+- Reproducible-build verification across at least two independent builders
+- Rollback and recovery paths tested under power loss and partial update
+
+**Key custody and signing**
+- A documented key ceremony; signing keys held in an HSM, never in a JSON export
+- Secure Boot key hierarchy (PK / KEK / db) with a managed enrolment process
+- Separate development, staging, and production signing identities
+- Revocation procedures for compromised keys and withdrawn images
+
+**Quality assurance**
+- A hardware qualification matrix covering every supported platform
+- Boot, suspend/resume, driver, and stress testing on physical hardware
+- Failure-injection testing: corrupt downloads, truncated writes, missing tools, disk-full
+- Fuzzing of the YAML parser, Kconfig gate, and manifest verifier
+
+**Compliance and legal**
+- Licence audit — note that `GenContainerWithTransform` is **GPL-3.0** while sibling projects
+  are MIT; linking boundaries must be reviewed
+- Export-control review for the cryptographic components
+- SBOM generation and vulnerability monitoring for every shipped component
+- Recorded third-party and vendor-driver licence acceptance per image
+
+**Sector certification (only where applicable)**
+- Medical (IEC 62304), automotive (ISO 26262), industrial (IEC 61508), aviation (DO-178C), and
+  payment (PCI DSS) deployments each require a formal qualification programme that this
+  repository does **not** provide and cannot substitute for.
+
+**Operations**
+- Signed update channel with delta verification and staged rollout
+- Telemetry policy that is opt-in, anonymised, and documented
+- Incident response and forensic audit-trail retention
+
+---
+
+## Contributing
+
+Contributions are welcome, particularly:
+
+1. **Hardware testing reports** — the single most valuable contribution. Boot an image on real
+   hardware and report the fingerprint, the definition, and the outcome.
+2. **Kconfig fragments** for specific hardware classes and use cases.
+3. **sched_ext programs** and the YAML policy that generates them.
+4. **Failure-mode coverage** — what breaks, and how it should fail cleanly.
+5. **Documentation corrections** — especially anywhere the manual overstates what is implemented.
+
+Please keep the CLI surface, exit codes, and diagnostic codes stable within a major version, and
+never introduce a silent fallback for a missing dependency.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+Sibling projects carry their own licences. `GenContainerWithTransform` is GPL-3.0-or-later;
+review linking boundaries before redistribution.
+
+---
+
+## Acknowledgements
+
+Built on the Linux kernel and the work of its maintainers. Cryptographic verification uses GnuPG
+and the kernel.org Web Key Directory. Scheduler tailoring uses eBPF and `sched_ext`. Image
+assembly uses GRUB, `xorriso`, and `qemu-img`.
+
+Part of the LOWL software-printing pipeline:
+**[lowl](https://github.com/amatarazzoconsulting/lowl)** ·
+**[gen_desktop](https://github.com/amatarazzoconsulting/gen_desktop)** ·
+**[gen_data_component](https://github.com/amatarazzoconsulting/gen_data_component)** ·
+**[genetic_cipher](https://github.com/amatarazzoconsulting/genetic_cipher)**
+
+---
+
+*Describe the machine once. Build it everywhere.*
+````
+
+---
+
+**Two notes on using this:**
+
+The badges are static `shields.io` URLs, so they render immediately with no repository configuration. When you add CI, swap the status badge for a workflow badge (`…/actions/workflows/ci.yml/badge.svg`) and add coverage — but only once the tests genuinely exist, since the prototype warning is currently the honest signal.
+
+The **Corporate publishing** section is deliberately long. Your vision documents describe aviation, medical, and financial product types; a reader arriving from those documents needs to see plainly that a build orchestrator is not a qualification programme. Stating that boundary in the README protects both you and anyone who deploys it.
