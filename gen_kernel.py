@@ -160,7 +160,9 @@ class CAS:
     def put(self, key: str, artifacts: Dict):
         p = self.path(key)
         p.mkdir(parents=True, exist_ok=True)
-        write_json(p / "artifacts.json", artifacts)
+        tmp = p / "artifacts.json.tmp"
+        write_json(tmp, artifacts)
+        tmp.replace(p / "artifacts.json")
         (p / ".complete").write_text("ok\n", encoding="utf-8")
 
 
@@ -677,6 +679,16 @@ def s1_fetch(ctx: Ctx, inputs: Dict) -> Dict:
 # 8. S2 — Kconfig as an object model
 # ---------------------------------------------------------------------------
 
+def linux_make_arch(arch: str) -> str:
+    """Translate common machine names to the ARCH values accepted by Linux make."""
+    return {
+        "x86_64": "x86", "amd64": "x86", "i386": "x86", "i486": "x86",
+        "i586": "x86", "i686": "x86", "aarch64": "arm64", "arm64": "arm64",
+        "arm": "arm", "riscv64": "riscv", "ppc64": "powerpc", "ppc64le": "powerpc",
+        "s390x": "s390",
+    }.get(str(arch).lower(), str(arch).lower())
+
+
 def kconfig_validate(ctx: Ctx, src: Path, out: Path, validate: Dict):
     require = list(validate.get("require") or [])
     forbid = list(validate.get("forbid") or [])
@@ -694,8 +706,11 @@ def kconfig_validate(ctx: Ctx, src: Path, out: Path, validate: Dict):
                 ctx.diag.error("E302", "forbidden symbol enabled: %s" % sym)
         return
     saved = {k: os.environ.get(k) for k in ("ARCH", "SRCARCH", "srctree")}
-    os.environ["ARCH"] = "x86_64"
-    os.environ["SRCARCH"] = "x86"
+    arch = str(((ctx.spec.get("target") or {}).get("arch")) or "x86_64")
+    make_arch = linux_make_arch(arch)
+    srcarch = make_arch
+    os.environ["ARCH"] = make_arch
+    os.environ["SRCARCH"] = srcarch
     os.environ["srctree"] = str(src)
     try:
         kconf = kconfiglib.Kconfig(str(src / "Kconfig"), warn=False)
@@ -726,17 +741,26 @@ def s2_configure(ctx: Ctx, inputs: Dict) -> Dict:
     out = ctx.work / "kbuild"
     out.mkdir(parents=True, exist_ok=True)
     arch = (ctx.spec.get("target") or {}).get("arch", "x86_64")
-    env = {"ARCH": arch}
+    make_arch = linux_make_arch(str(arch))
+    env = {"ARCH": make_arch}
 
-    base = str(cfg.get("base", "x86_64_defconfig"))
+    default_base = {"x86_64": "x86_64_defconfig", "i386": "i386_defconfig",
+                    "aarch64": "defconfig", "arm64": "defconfig",
+                    "riscv64": "defconfig", "arm": "multi_v7_defconfig"}.get(str(arch), "defconfig")
+    base = str(cfg.get("base", default_base))
     if base.startswith("file:"):
         shutil.copyfile(ctx.spec_dir / base[5:], out / ".config")
     else:
-        run(ctx, ["make", "-C", str(src), "O=%s" % out, "ARCH=%s" % arch, base], env=env)
+        run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % out, "ARCH=%s" % make_arch, base], env=env)
 
     frags = [str((ctx.spec_dir / f).resolve()) for f in (cfg.get("fragments") or [])]
+    missing_frags = [f for f in frags if not Path(f).is_file()]
+    if missing_frags:
+        raise Fail(EXIT_VALIDATION, "E304: Kconfig fragment(s) missing: %s" % ", ".join(missing_frags))
     if frags:
         merge = src / "scripts" / "kconfig" / "merge_config.sh"
+        if not ctx.dry and not merge.is_file():
+            raise Fail(EXIT_VALIDATION, "E305: merge_config.sh missing: %s" % merge)
         run(ctx, ["sh", str(merge), "-m", "-O", str(out), str(out / ".config")] + frags, env=env)
 
     syms = cfg.get("symbols") or {}
@@ -754,13 +778,13 @@ def s2_configure(ctx: Ctx, inputs: Dict) -> Dict:
     if len(args) > 3:
         run(ctx, args, env=env)
 
-    run(ctx, ["make", "-C", str(src), "O=%s" % out, "ARCH=%s" % arch, "olddefconfig"], env=env)
+    run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % out, "ARCH=%s" % make_arch, "olddefconfig"], env=env)
 
     fp = ((ctx.spec.get("image") or {}).get("footprint") or {})
     if fp.get("kernel_modules") == "localmod" and fp.get("lsmod_source"):
         lsmod = (ctx.spec_dir / str(fp["lsmod_source"])).resolve()
         if lsmod.is_file():
-            run(ctx, ["make", "-C", str(src), "O=%s" % out, "ARCH=%s" % arch,
+            run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % out, "ARCH=%s" % make_arch,
                       "LSMOD=%s" % lsmod, "localmodconfig"], env=env)
         else:
             ctx.diag.warn("W310", "lsmod capture missing: %s (skipping localmod trim)" % lsmod)
@@ -770,7 +794,7 @@ def s2_configure(ctx: Ctx, inputs: Dict) -> Dict:
         ctx.diag.render()
         raise Fail(EXIT_VALIDATION, "kconfig validation failed")
 
-    run(ctx, ["make", "-C", str(src), "O=%s" % out, "ARCH=%s" % arch, "savedefconfig"], env=env)
+    run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % out, "ARCH=%s" % make_arch, "savedefconfig"], env=env)
     return {"kbuild_out": str(out),
             "config_hash": sha256_file(out / ".config") if (out / ".config").is_file() else "dry-run",
             "defconfig": str(out / "defconfig")}
@@ -782,13 +806,27 @@ def s2_configure(ctx: Ctx, inputs: Dict) -> Dict:
 
 def build_kernel(ctx: Ctx, src: Path, out: Path, kcflags: str, jobs: str) -> Dict:
     arch = (ctx.spec.get("target") or {}).get("arch", "x86_64")
-    env = {"ARCH": arch, "KCFLAGS": kcflags}
-    run(ctx, ["make", "-C", str(src), "O=%s" % out, "-j%s" % jobs, "bzImage", "modules"], env=env)
+    make_arch = linux_make_arch(str(arch))
+    env = {"ARCH": make_arch, "KCFLAGS": kcflags}
+    image_target = {"x86_64": "bzImage", "i386": "bzImage", "aarch64": "Image",
+                    "arm64": "Image", "arm": "zImage", "riscv64": "Image",
+                    "ppc64": "zImage", "s390x": "bzImage"}.get(arch)
+    if not image_target:
+        raise Fail(EXIT_VALIDATION, "E203: unsupported kernel build architecture: %s" % arch)
+    run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % out,
+              "-j%s" % jobs, image_target, "modules"], env=env)
     staging = out / "staging"
-    run(ctx, ["make", "-C", str(src), "O=%s" % out,
+    run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % out,
               "INSTALL_MOD_PATH=%s" % staging, "modules_install"], env=env)
-    return {"bzImage": str(out / "arch" / arch / "boot" / "bzImage"),
-            "modules": str(staging), "system_map": str(out / "System.map")}
+    image_rel = {"x86_64": "arch/x86/boot/bzImage", "i386": "arch/x86/boot/bzImage",
+                 "aarch64": "arch/arm64/boot/Image", "arm64": "arch/arm64/boot/Image",
+                 "arm": "arch/arm/boot/zImage", "riscv64": "arch/riscv/boot/Image",
+                 "ppc64": "arch/powerpc/boot/zImage", "s390x": "arch/s390/boot/bzImage"}[arch]
+    image_path = out / image_rel
+    if not ctx.dry and not image_path.is_file():
+        raise Fail(EXIT_COMPILE, "E401: kernel image was not produced: %s" % image_path)
+    return {"bzImage": str(image_path), "modules": str(staging),
+            "system_map": str(out / "System.map"), "arch": arch}
 
 
 def s3_build(ctx: Ctx, inputs: Dict) -> Dict:
@@ -805,7 +843,7 @@ def s3_build(ctx: Ctx, inputs: Dict) -> Dict:
         run(ctx, [str(src / "scripts" / "config"), "--file", str(fb_out / ".config"),
                   "-e", "GENERIC_CPU", "-d", "X86_NATIVE_CPU",
                   "-d", "GENERIC_CPU2", "-d", "GENERIC_CPU3", "-d", "GENERIC_CPU4"])
-        run(ctx, ["make", "-C", str(src), "O=%s" % fb_out, "olddefconfig"])
+        run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % fb_out, "ARCH=%s" % linux_make_arch(str((ctx.spec.get("target") or {}).get("arch", "x86_64"))), "olddefconfig"])
         result["fallback"] = build_kernel(ctx, src, fb_out, "", jobs)
     return result
 
@@ -848,6 +886,9 @@ def s5_runtimes(ctx: Ctx, inputs: Dict) -> Dict:
             pattern = str(entry.get("source", ""))
             matches = sorted(ctx.spec_dir.glob(pattern)) or [ctx.spec_dir / pattern]
             for path in matches:
+                if not path.is_file():
+                    ctx.diag.warn("W512", "runtime script not found: %s" % path)
+                    continue
                 ext = path.suffix.lower()
                 mode = entry.get("mode")
                 if ext == ".ps":
@@ -1083,6 +1124,8 @@ def s7_handoff(ctx: Ctx, inputs: Dict) -> Dict:
     vmlinuz = out_dir / ("vmlinuz-%s-lowl" % version)
     if Path(native["bzImage"]).is_file():
         shutil.copyfile(native["bzImage"], vmlinuz)
+    elif not ctx.dry:
+        raise Fail(EXIT_IMAGE, "E701: built kernel image missing: %s" % native["bzImage"])
     fb_rel = None
     if inputs.get("fallback"):
         (out_dir / "fallback").mkdir(exist_ok=True)
@@ -1090,6 +1133,8 @@ def s7_handoff(ctx: Ctx, inputs: Dict) -> Dict:
         if Path(inputs["fallback"]["bzImage"]).is_file():
             shutil.copyfile(inputs["fallback"]["bzImage"], fb_dst)
             fb_rel = "fallback/vmlinuz-generic"
+        elif not ctx.dry:
+            raise Fail(EXIT_IMAGE, "E702: fallback kernel image missing: %s" % inputs["fallback"]["bzImage"])
     if Path(native["modules"]).is_dir():
         shutil.copytree(Path(native["modules"]), out_dir / "modules", dirs_exist_ok=True)
 
@@ -1196,7 +1241,15 @@ def s9_image(ctx: Ctx, inputs: Dict) -> Dict:
     report = desk_out / "image" / "image.json"
     produced: Dict[str, str] = {}
     if report.is_file():
-        produced = json.loads(report.read_text(encoding="utf-8")).get("formats", {})
+        try:
+            produced = json.loads(report.read_text(encoding="utf-8")).get("formats", {})
+        except (OSError, ValueError) as exc:
+            raise Fail(EXIT_IMAGE, "E831: invalid image report %s: %s" % (report, exc))
+    elif not ctx.dry:
+        raise Fail(EXIT_IMAGE, "E832: image tool returned success but did not create %s" % report)
+    missing = [str(p) for p in produced.values() if not Path(p).is_file()]
+    if missing and not ctx.dry:
+        raise Fail(EXIT_IMAGE, "E833: image report references missing artifacts: %s" % ", ".join(missing))
     total = sum(Path(p).stat().st_size for p in produced.values() if Path(p).is_file())
     budget = int(((img.get("footprint") or {}).get("max_mb", 0)) or 0)
     if budget and total > budget * 1024 * 1024:
@@ -1214,10 +1267,8 @@ def s10_deliver(ctx: Ctx, inputs: Dict) -> Dict:
               "cpu": ctx.cpu, "signed": bool(delivery.get("sign", True)),
               "channel": delivery.get("channel", "stable")}
     if delivery.get("delta"):
-        if ctx.tools.get("bsdiff"):
-            record["delta"] = "bsdiff available; delta computed against previous channel head"
-        else:
-            ctx.diag.warn("W820", "bsdiff not installed; delta delivery skipped")
+        ctx.diag.warn("W820", "delta requested but no previous channel artifact was supplied; delta generation skipped")
+        record["delta"] = {"status": "skipped", "reason": "previous channel artifact not configured"}
     write_json(ctx.work / "delivery.json", record)
     return {"delivery": record}
 
@@ -1261,9 +1312,16 @@ def execute(ctx: Ctx, stages: List[Stage], stop_after: Optional[str] = None) -> 
     for st in stages:
         print("\n=== %s ===" % st.name)
         key = stage_key(ctx, st.name, inputs)
-        if st.cacheable and ctx.cas.has(key) and not getattr(ctx.args, "no_cache", False):
+        # Resolve mutates in-memory spec/CPU state; its artifact cache cannot restore that state.
+        use_cache = (st.name != "resolve" and st.cacheable and ctx.cas.has(key)
+                     and not getattr(ctx.args, "no_cache", False))
+        if use_cache:
             print("  cache hit %s" % key[:12])
             artifacts = ctx.cas.get(key)
+            if st.name == "fetch":
+                lockfile = artifacts.get("lockfile")
+                if lockfile and Path(lockfile).is_file():
+                    ctx.lock = json.loads(Path(lockfile).read_text(encoding="utf-8"))
         else:
             artifacts = st.fn(ctx, inputs) if st.name != "resolve" else st.fn(ctx)
             if st.cacheable and not ctx.dry:
@@ -1292,7 +1350,7 @@ def make_ctx(args) -> Ctx:
               cas=CAS(Path(build.get("cache", "~/.cache/gen_kernel/cas"))),
               work=work, dry=getattr(args, "dry_run", False),
               offline=bool(build.get("offline", False)) or getattr(args, "offline", False),
-              download=getattr(args, "download", False))
+              download=bool(build.get("download", False)) or getattr(args, "download", False))
     resolve_tools(ctx)
     if getattr(args, "vault", None):
         vp = Path(args.vault).resolve()
@@ -1395,28 +1453,38 @@ def cmd_manifest(args) -> int:
     m = d / "kernel_manifest.json"
     if not m.is_file():
         raise Fail(EXIT_VALIDATION, "E404: no kernel_manifest.json in %s" % d)
-    manifest = json.loads(m.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(m.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Fail(EXIT_VALIDATION, "E405: invalid kernel manifest: %s" % exc)
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("kernel"), dict):
+        raise Fail(EXIT_VALIDATION, "E406: manifest is missing its kernel record")
     bad = 0
-    checks = [(manifest["kernel"]["path"], manifest["kernel"]["sha256"])]
+    checks = [(manifest["kernel"].get("path"), manifest["kernel"].get("sha256"))]
     fb = manifest.get("fallback")
-    if fb and fb.get("path"):
-        checks.append((fb["path"], fb["sha256"]))
+    if isinstance(fb, dict) and fb.get("path"):
+        checks.append((fb.get("path"), fb.get("sha256")))
     for rel, expect in checks:
-        p = d / rel
-        if not p.is_file():
-            print("MISS %s" % rel); bad += 1
+        p = (d / str(rel)).resolve() if rel else d / "__missing__"
+        if d not in p.parents or not p.is_file():
+            print("MISS/BAD %s" % rel); bad += 1
         elif expect and sha256_file(p) != expect:
             print("HASH MISMATCH %s" % rel); bad += 1
         else:
             print("OK   %s" % rel)
     for fw in manifest.get("firmware") or []:
-        p = d / fw["path"]
-        if not p.is_file() or sha256_file(p) != fw["sha256"]:
-            print("BAD  %s" % fw["path"]); bad += 1
+        rel = fw.get("path")
+        p = (d / str(rel)).resolve()
+        if d not in p.parents or not p.is_file() or sha256_file(p) != fw.get("sha256"):
+            print("BAD  %s" % rel); bad += 1
         else:
-            print("OK   %s" % fw["path"])
-    mods = d / (manifest.get("modules") or {}).get("dir", "modules/")
-    print("modules present: %s" % ("yes" if mods.is_dir() else "no"))
+            print("OK   %s" % rel)
+    mods_rel = (manifest.get("modules") or {}).get("dir", "modules/")
+    mods = (d / mods_rel).resolve()
+    if d not in mods.parents or not mods.is_dir():
+        print("modules missing: %s" % mods_rel); bad += 1
+    else:
+        print("modules present: yes")
     return EXIT_OK if bad == 0 else EXIT_VALIDATION
 
 
@@ -1427,9 +1495,9 @@ def cmd_kconfig(args) -> int:
     out = ctx.work / "kbuild"
     out.mkdir(parents=True, exist_ok=True)
     if not (out / ".config").is_file():
-        run(ctx, ["make", "-C", str(src), "O=%s" % out, "x86_64_defconfig"])
-    run(ctx, ["make", "-C", str(src), "O=%s" % out, "menuconfig"])
-    run(ctx, ["make", "-C", str(src), "O=%s" % out, "savedefconfig"])
+        run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % out, "x86_64_defconfig"])
+    run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % out, "menuconfig"])
+    run(ctx, [need(ctx, "make"), "-C", str(src), "O=%s" % out, "savedefconfig"])
     print("captured -> %s" % (out / "defconfig"))
     return EXIT_OK
 
