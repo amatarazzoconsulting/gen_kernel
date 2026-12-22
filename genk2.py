@@ -856,22 +856,25 @@ def gcgen_socket_fetch(ctx: Ctx, channel: Dict, package: str, dest: Path) -> Dic
     comp_ref = channel.get("component")
     if not comp_ref:
         raise Fail(EXIT_ACQUIRE, "E120: gcgen_socket channel '%s' has no component" % channel.get("name"))
+
+    # Fix: Use the component reference directly instead of hardcoded 'incoming/<package>'
     comp_path = (ctx.spec_dir / str(comp_ref)).resolve()
     if not comp_path.is_file():
         raise Fail(EXIT_ACQUIRE, "E121: cipher component not found: %s" % comp_path)
+
     if not os.environ.get("GC_LIBRARY_KEY"):
         ctx.diag.warn("W122", "GC_LIBRARY_KEY not set; sealed driver may fail at runtime")
-    
+
     build_dir = ctx.work / "cipher" / str(channel["name"])
     info = gcgen_invoke(ctx, comp_path, build_dir, build=True)
-    
+
     # Collect actual output artifacts
     artifact_dir = Path(info["artifact_dir"])
     artifacts = []
     if artifact_dir.is_dir():
         for ext in ("*.so", "*.dylib", "*.dll", "*.gcs", "*.a", "*.lib"):
             artifacts.extend(artifact_dir.rglob(ext))
-    
+
     # Copy the primary artifact (shared lib or sealed blob)
     primary = next((a for a in artifacts if a.suffix in (".so", ".dylib", ".dll", ".gcs")), None)
     if not ctx.dry:
@@ -882,12 +885,11 @@ def gcgen_socket_fetch(ctx: Ctx, channel: Dict, package: str, dest: Path) -> Dic
             raise Fail(EXIT_ACQUIRE,
                        "E123: vendor channel produced no payload for '%s' in %s"
                        % (package, artifact_dir))
-    
+
     return {"channel": channel["name"], "package": package,
             "sha256": sha256_file(dest) if dest.is_file() else "dry-run",
             "vendor_signature": "verified-by-channel",
             "artifact_dir": str(artifact_dir)}
-
 
 def s1_fetch(ctx: Ctx, inputs: Dict) -> Dict:
     acq = ctx.spec.get("acquisition") or {}
